@@ -219,8 +219,8 @@ export default function ReportsPage() {
                             item.pct >= 75
                               ? 'var(--color-correct)'
                               : item.pct >= 50
-                              ? 'var(--color-warn)'
-                              : 'var(--color-wrong)'
+                                ? 'var(--color-warn)'
+                                : 'var(--color-wrong)'
                         }}
                       />
                     </div>

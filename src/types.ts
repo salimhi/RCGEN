@@ -94,6 +94,147 @@ export interface RCTest {
   created_at?: string;
 }
 
+export type DiagnosticsStageStatus = 'done' | 'retried' | 'skipped' | 'failed';
+
+export interface DiagnosticsStageEntry {
+  step:
+    | 'passage_check'
+    | 'gemini_generation'
+    | 'structural_checks'
+    | 'groq_review'
+    | 'repair_round_1'
+    | 'repair_round_2'
+    | 'regeneration'
+    | 'gemini_review'
+    | 'final_selection'
+    | 'save';
+  label: string;
+  status: DiagnosticsStageStatus;
+  durationMs: number;
+  note?: string;
+  httpStatus?: number;
+  finishReason?: string;
+  retries?: number;
+  timedOut?: boolean;
+}
+
+export interface DiagnosticsCallTokenUsage {
+  callName: string;
+  provider: 'gemini' | 'groq';
+  model: string;
+  promptTokens?: number;
+  candidatesTokens?: number;
+  totalTokens?: number;
+  durationMs?: number;
+}
+
+export interface DiagnosticsIssue {
+  code: string;
+  plainText: string;
+  severity: 'hard' | 'soft';
+  action: 'kept_with_flag' | 'sent_to_repair' | 'replaced' | 'dropped';
+  stage: string;
+}
+
+export type QuestionAssemblyStatus =
+  | 'reviewed'
+  | 'repaired'
+  | 'unreviewed'
+  | 'rule-based'
+  | 'dropped';
+
+export interface DiagnosticsQuestionEntry {
+  id: string;
+  finalNumber?: number;
+  subtypeId?: string;
+  questionType?: string;
+  status: QuestionAssemblyStatus;
+  passedOn?: 'initial' | 'repair_1' | 'repair_2' | 'regeneration' | 'unreviewed' | 'rule-based' | 'none';
+  issues: DiagnosticsIssue[];
+  intendedLetter?: string;
+  reviewerChosenLetter?: string;
+  evidenceQuote?: string;
+  reviewerQuote?: string;
+  optionTexts?: { letter: string; text: string }[];
+}
+
+export interface DiagnosticsFailureEvent {
+  stage: string;
+  questionId?: string;
+  code: string;
+  reason: string;
+  outcome: string;
+}
+
+export interface DiagnosticsReviewerProof {
+  reviewerUsed: 'groq' | 'gemini' | 'none';
+  passageSeenByReviewer: boolean;
+  reviewerPassageWordCount: number;
+  sourcePassageWordCount: number;
+  questionsReviewed: number;
+  optionsShortened?: boolean;
+}
+
+export interface GenerationDiagnostics {
+  httpStatus?: number;
+  finishReason?: string;
+  tokenUsage?: {
+    promptTokens?: number;
+    candidatesTokens?: number;
+    totalTokens?: number;
+  };
+  questionsReturned?: number;
+  questionsChecked?: number;
+  questionsPassed?: number;
+  rejectionReasons?: string[];
+  reviewerUsed?: 'groq' | 'gemini' | 'none';
+  groqUnavailable?: boolean;
+  groqModelUsed?: string;
+  groqModelsTried?: string[];
+  groqFailureMessage?: string;
+  groqFailureClass?: string;
+  errorMessage?: string;
+  perQuestionEvidence?: { id: string; evidenceFound: boolean | null }[];
+  flags?: string[];
+  qualityFlags?: string[];
+  modelUsed?: string;
+  timestamp?: string;
+  plannedSubtypes?: { slotIndex: number; primary: string; backups: [string, string] }[];
+  actualReturnedSubtypes?: string[];
+  substitutionCount?: number;
+  repairBreakdown?: {
+    constraint: number;
+    crossOption: number;
+    lengthBias: number;
+    exactText: number;
+    reviewer: number;
+  };
+  questionsSentToRepair?: number;
+  apiCallCount?: number;
+
+  // Part E expanded diagnostics fields
+  summary?: string;
+  assemblyMode?: 'ai_reviewed' | 'ai_unreviewed' | 'hybrid' | 'rule_based';
+  totalDurationMs?: number;
+  timeline?: DiagnosticsStageEntry[];
+  callUsages?: DiagnosticsCallTokenUsage[];
+  groqTokenUsage?: {
+    promptTokens?: number;
+    candidatesTokens?: number;
+    totalTokens?: number;
+  };
+  reviewerProof?: DiagnosticsReviewerProof;
+  questionDetails?: DiagnosticsQuestionEntry[];
+  whereItWentWrong?: DiagnosticsFailureEvent[];
+  sourcePassageWordCount?: number;
+  selectedCount?: number;
+  repairedCount?: number;
+  unreviewedCount?: number;
+  ruleBasedCount?: number;
+  droppedCount?: number;
+  thinkingBudgetUsed?: number | null;
+}
+
 export interface TypeBreakdownItem {
   type: string;
   correct: number;

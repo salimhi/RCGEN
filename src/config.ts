@@ -11,10 +11,20 @@ export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const TESTED_GROQ_MODELS = GROQ_STARTING_MODELS;
 export const GROQ_MODEL_DEFAULT = GROQ_MODEL_DEFAULT_VAL; // 'Auto'
 
-export const TOTAL_PIPELINE_TIMEOUT_MS = 60000;
+export const TOTAL_PIPELINE_TIMEOUT_MS = 90000;
 export const GEMINI_CALL_TIMEOUT_MS = 30000;
 export const GROQ_CALL_TIMEOUT_MS = 20000;
 export const GEMINI_REQUEST_TIMEOUT_MS = 30000;
+
+// Over-generation & pipeline settings
+export const CANDIDATE_COUNT_CAT = 6;
+export const CANDIDATE_COUNT_GMAT = 7;
+export const FINAL_COUNT_CAT = 4;
+export const FINAL_COUNT_GMAT = 5;
+export const MAX_REPAIR_ROUNDS = 2;
+export const GEMINI_THINKING_BUDGET = 1024;
+export const REVIEWER_MAX_PROMPT_CHARS = 16000;
+export const MAX_EVIDENCE_WORDS = 30;
 
 /**
  * Question Set Theme & Distractor Quality Thresholds:

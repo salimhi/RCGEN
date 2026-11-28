@@ -123,7 +123,7 @@ export default function GeneratingOverlay({
                 Building Your {examType} Reading Comprehension Test
               </h2>
               <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>
-                Calibrating {difficulty} difficulty &amp; rigorous option psychometrics · <span className="font-medium" style={{ color: 'var(--color-accent)' }}>This can take up to a minute.</span>
+                Calibrating {difficulty} difficulty &amp; rigorous option psychometrics · <span className="font-medium" style={{ color: 'var(--color-accent)' }}>This can take about a minute, sometimes longer.</span>
               </p>
             </div>
           </div>

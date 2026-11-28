@@ -27,69 +27,29 @@ import {
   FileText
 } from 'lucide-react';
 import { createPortal } from 'react-dom';
-import type { RCTest, RCAttempt } from '../types';
+import type { RCTest, RCAttempt, GenerationDiagnostics } from '../types';
 import { useProfile } from '../contexts/ProfileContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { getTest } from '../lib/testStore';
 import { saveAttempt, getAttempts, saveCustomTest } from '../lib/storage';
-import { generateRcQuestions, formatQualityNote } from '../lib/geminiClient.ts';
+import {
+  generateRcQuestions,
+  formatQualityNote,
+  computePlainReason,
+  computeVerificationSentence,
+  sanitizeDiagnosticsText,
+  formatQuestionStatusLabel,
+  formatDiagnosticsCopyText,
+  formatAssemblyBadgeLabel,
+  formatStructuredFailureReason,
+  scrubSecret
+} from '../lib/geminiClient.ts';
 export { formatQualityNote };
 
 interface HighlightSpan {
   paraIdx: number;
   text: string;
   thread: 1 | 2;
-}
-
-function computePlainReason(reason?: string | null): string {
-  if (!reason) {
-    return 'Gemini AI generation was unsuccessful; deterministic rule-based algorithm was used instead.';
-  }
-  if (reason.includes('unverified') || reason.includes('minimum required is') || reason.includes('validation and review')) {
-    return 'Not enough questions survived structural checks and independent blind reviewer verification.';
-  }
-  if (reason.includes('could not be verified against passage evidence')) {
-    return 'Gemini generated questions, but not enough options could be verified against exact passage evidence.';
-  }
-  if (reason.includes('HTTP 429') || reason.includes('rate_limited')) {
-    return 'Google Gemini API rate limit or quota was exceeded.';
-  }
-  if (reason.includes('HTTP 403') || reason.includes('API_KEY_INVALID') || reason.includes('missing_key')) {
-    return 'Google Gemini API key was rejected as invalid, missing, or unauthorized.';
-  }
-  if (reason.includes('timed out') || reason.includes('timeout')) {
-    return 'Gemini API request exceeded the timeout window.';
-  }
-  if (reason.includes('MAX_TOKENS')) {
-    return 'Gemini generation reached the maximum output token limit before completing.';
-  }
-  return reason;
-}
-
-function computeVerificationSentence(test?: RCTest | null): string {
-  if (!test) return '';
-  const info = test.verification_info;
-  const diag = test.generation_diagnostics;
-  if (!info && !diag) return 'Generated with AI.';
-
-  const groqModel = info?.groqModelUsed || diag?.groqModelUsed;
-  const groqFailMsg = diag?.groqFailureMessage || info?.groqFailureMessage;
-
-  if (info?.groqUnavailable || diag?.groqUnavailable) {
-    const reasonMsg = groqFailMsg ? ` (${groqFailMsg})` : '';
-    return `Groq failed${reasonMsg}, so Gemini checked the answers (${info?.questionsKept ?? diag?.questionsPassed ?? 0} of ${info?.questionsChecked ?? diag?.questionsChecked ?? 0} questions kept).`;
-  }
-  if (info?.reviewer === 'groq' || diag?.reviewerUsed === 'groq') {
-    const modelTag = groqModel ? `checked by Groq (${groqModel})` : 'checked by Groq';
-    return `${info?.questionsKept ?? diag?.questionsPassed ?? 0} of ${info?.questionsChecked ?? diag?.questionsChecked ?? 0} questions kept (${modelTag}).`;
-  }
-  if (info?.reviewer === 'gemini' || diag?.reviewerUsed === 'gemini') {
-    return `${info?.questionsKept ?? diag?.questionsPassed ?? 0} of ${info?.questionsChecked ?? diag?.questionsChecked ?? 0} questions kept after checking by Gemini.`;
-  }
-  if (info?.reviewer === 'none' || diag?.reviewerUsed === 'none') {
-    return 'answers were not double-checked';
-  }
-  return `${info?.questionsKept ?? diag?.questionsPassed ?? 0} questions verified.`;
 }
 
 export default function PlayerPage() {
@@ -379,29 +339,32 @@ export default function PlayerPage() {
     }
 
     if (test.generation_source === 'ai') {
-      const sentence = computeVerificationSentence(test);
-      const isGroq = test.verification_info?.reviewer === 'groq' || test.generation_diagnostics?.reviewerUsed === 'groq';
-      const groqModel = test.verification_info?.groqModelUsed || test.generation_diagnostics?.groqModelUsed;
+      const sentence = sanitizeDiagnosticsText(computeVerificationSentence(test), submitted, geminiKey);
+      const badgeLabel = formatAssemblyBadgeLabel(test);
+      const mode = test.generation_diagnostics?.assemblyMode;
+      const isCaution = mode === 'ai_unreviewed' || mode === 'hybrid' || (test.generation_diagnostics?.ruleBasedCount ?? 0) > 0;
+      const badgeToneColor = isCaution ? 'var(--color-warn)' : 'var(--color-correct)';
+      const badgeToneBg = isCaution ? 'var(--color-warn-soft)' : 'var(--color-correct-soft)';
       return (
         <div className="inline-flex items-center gap-1.5 shrink-0">
           <span
             className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold shrink-0 border"
             style={{
-              backgroundColor: 'var(--color-correct-soft)',
-              color: 'var(--color-correct)',
-              borderColor: 'var(--color-correct)'
+              backgroundColor: badgeToneBg,
+              color: badgeToneColor,
+              borderColor: badgeToneColor
             }}
             title={sentence}
           >
-            <CheckCircle2 className="w-3 h-3" />
-            <span>{isGroq && groqModel ? `Successful AI · checked by Groq (${groqModel})` : 'Successful AI'}</span>
+            {isCaution ? <AlertCircle className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
+            <span>{badgeLabel}</span>
           </span>
           <button
             type="button"
             onClick={() => setFallbackModalOpen(true)}
             className="text-[11px] font-medium underline cursor-pointer hover:opacity-80 transition-opacity"
-            style={{ color: 'var(--color-correct)' }}
-            title="View verification details and quality notes"
+            style={{ color: badgeToneColor }}
+            title="View generation details and quality notes"
           >
             Details
           </button>
@@ -410,6 +373,11 @@ export default function PlayerPage() {
     }
 
     if (test.generation_source === 'fallback') {
+      const safeFallbackTip = sanitizeDiagnosticsText(
+        computePlainReason(test.generation_reason, test),
+        submitted,
+        geminiKey
+      );
       return (
         <div className="inline-flex items-center gap-1.5 shrink-0">
           <button
@@ -421,10 +389,10 @@ export default function PlayerPage() {
               color: 'var(--color-warn)',
               borderColor: 'var(--color-warn)'
             }}
-            title={test.generation_reason ? `Click for details & AI retry: ${test.generation_reason}` : 'Click for details & AI retry'}
+            title={`Click for details & AI retry: ${safeFallbackTip}`}
           >
             <AlertCircle className="w-3 h-3" />
-            <span>Fallback</span>
+            <span>{formatAssemblyBadgeLabel(test)}</span>
           </button>
           <button
             type="button"
@@ -451,7 +419,7 @@ export default function PlayerPage() {
           title="Generated via deterministic rule-based algorithm"
         >
           <Cpu className="w-3 h-3" />
-          <span>Algorithm</span>
+          <span>{formatAssemblyBadgeLabel(test)}</span>
         </span>
       );
     }
@@ -459,41 +427,15 @@ export default function PlayerPage() {
     return null;
   };
 
-  const plainReason = computePlainReason(test?.generation_reason);
+  const plainReason = sanitizeDiagnosticsText(
+    computePlainReason(test?.generation_reason, test),
+    submitted,
+    geminiKey
+  );
 
   const handleCopyDiagnostics = () => {
-    const diag = test?.generation_diagnostics || {};
-    const lines = [
-      'PracticeRC Generation Diagnostics',
-      `Timestamp: ${diag.timestamp || new Date().toISOString()}`,
-      `Model: ${diag.modelUsed || 'gemini-3.5-flash-lite'}`,
-      `Reviewer: ${diag.reviewerUsed || test?.verification_info?.reviewer || 'none'}`,
-      ...(diag.groqModelUsed || test?.verification_info?.groqModelUsed
-        ? [`Groq Model: ${diag.groqModelUsed || test?.verification_info?.groqModelUsed}`]
-        : []),
-      `Groq Unavailable: ${Boolean(diag.groqUnavailable || test?.verification_info?.groqUnavailable)}`,
-      ...(diag.groqFailureMessage || test?.verification_info?.groqFailureMessage
-        ? [`Groq Failure: ${diag.groqFailureMessage || test?.verification_info?.groqFailureMessage}`]
-        : []),
-      `HTTP Status: ${diag.httpStatus ?? 'N/A'}`,
-      `finishReason: ${diag.finishReason ?? 'N/A'}`,
-      `Reason: ${plainReason}`,
-      `Raw Message: ${test?.generation_reason || 'N/A'}`,
-      `Token Usage: Prompt=${diag.tokenUsage?.promptTokens ?? 'N/A'}, Candidates=${diag.tokenUsage?.candidatesTokens ?? 'N/A'}, Total=${diag.tokenUsage?.totalTokens ?? 'N/A'}`,
-      `Questions Returned: ${diag.questionsReturned ?? 'N/A'}`,
-      `Questions Passed Verification: ${diag.questionsPassed ?? 'N/A'}`
-    ];
-    if (diag.rejectionReasons && diag.rejectionReasons.length > 0) {
-      lines.push('Rejection Details:');
-      diag.rejectionReasons.forEach((r: string) => lines.push(` - ${r}`));
-      diag.rejectionReasons.forEach((r: string) => {
-        const sanitized = !submitted
-          ? r.replace(/\b(Main Idea|Inference|Paragraph Function|Tone & Attitude|Strengthen \/ Weaken|Detail & Logic|Vocabulary in Context)\b/gi, 'Question')
-          : r;
-        lines.push(` - ${sanitized}`);
-      });
-    }
-    navigator.clipboard.writeText(lines.join('\n'));
+    const text = formatDiagnosticsCopyText(test, submitted, geminiKey);
+    navigator.clipboard.writeText(text);
     setCopyFeedback(true);
     setTimeout(() => setCopyFeedback(false), 2000);
   };
@@ -1261,241 +1203,448 @@ export default function PlayerPage() {
         </div>
       </div>
 
-      {/* Fallback Diagnostics & AI Retry Modal */}
+      {/* Generation Diagnostics & AI Retry Modal */}
       {fallbackModalOpen &&
         createPortal(
           <div
-            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/60 backdrop-blur-sm overflow-y-auto"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-2.5 sm:p-6 bg-black/60 backdrop-blur-sm overflow-y-auto"
             onClick={() => setFallbackModalOpen(false)}
             style={{ minHeight: '100vh', width: '100vw' }}
           >
-            <div
-              className="w-full max-w-lg rounded-2xl border p-6 shadow-2xl space-y-5 my-auto"
-              style={{
-                backgroundColor: 'var(--color-surface)',
-                borderColor: 'var(--color-border-strong)',
-                color: 'var(--color-ink)'
-              }}
-              onClick={(e) => e.stopPropagation()}
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="fallback-modal-title"
-            >
-              {/* Header */}
-              <div className="flex items-center justify-between pb-3 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                <div className="flex items-center gap-2.5">
-                  <div
-                    className="w-9 h-9 rounded-xl flex items-center justify-center"
-                    style={{
-                      backgroundColor: test?.generation_source === 'fallback' ? 'var(--color-warn-soft)' : 'var(--color-correct-soft)',
-                      color: test?.generation_source === 'fallback' ? 'var(--color-warn)' : 'var(--color-correct)'
-                    }}
-                  >
-                    {test?.generation_source === 'fallback' ? <AlertCircle className="w-5 h-5" /> : <CheckCircle2 className="w-5 h-5" />}
-                  </div>
-                  <div>
-                    <h3 id="fallback-modal-title" className="font-display text-base font-bold">
-                      {test?.generation_source === 'fallback' ? 'Fallback Generation Diagnostics' : 'Generation Diagnostics & Details'}
-                    </h3>
-                    <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>
-                      Telemetry details &amp; quality notes
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setFallbackModalOpen(false)}
-                  className="p-1.5 rounded-lg hover:opacity-75 cursor-pointer"
-                  style={{ color: 'var(--color-text-soft)' }}
-                  aria-label="Close modal"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
+            {(() => {
+              const diag = (test?.generation_diagnostics || {}) as GenerationDiagnostics;
+              const sanitize = (s: string) => sanitizeDiagnosticsText(s, submitted, geminiKey);
+              const summaryText = sanitize(
+                diag.summary ||
+                  (test?.generation_source === 'fallback'
+                    ? plainReason
+                    : computeVerificationSentence(test))
+              );
+              const isRuleFallback = test?.generation_source === 'fallback' || diag.assemblyMode === 'rule_based';
+              const actionLabel = (a: string) =>
+                a === 'kept_with_flag'
+                  ? 'kept with a flag'
+                  : a === 'sent_to_repair'
+                  ? 'sent to repair'
+                  : a === 'replaced'
+                  ? 'replaced'
+                  : 'dropped';
+              const statusTone = (status: string) => {
+                if (status === 'done' || status === 'reviewed') return 'var(--color-correct)';
+                if (status === 'retried' || status === 'repaired' || status === 'unreviewed') return 'var(--color-warn)';
+                if (status === 'failed' || status === 'dropped') return 'var(--color-wrong)';
+                return 'var(--color-text-muted)';
+              };
 
-              {/* Plain Reason Summary */}
-              <div
-                className="p-3.5 rounded-xl border text-xs leading-relaxed space-y-1"
-                style={{
-                  backgroundColor: 'var(--color-surface-2)',
-                  borderColor: 'var(--color-border)'
-                }}
-              >
-                <span
-                  className="font-semibold block uppercase tracking-wider text-[10px]"
-                  style={{ color: test?.generation_source === 'fallback' ? 'var(--color-warn)' : 'var(--color-correct)' }}
-                >
-                  {test?.generation_source === 'fallback' ? 'Reason Summary' : 'Verification Summary'}
-                </span>
-                <p className="text-sm font-medium" style={{ color: 'var(--color-ink)' }}>
-                  {test?.generation_source === 'fallback' ? plainReason : computeVerificationSentence(test)}
-                </p>
-              </div>
-
-              {/* Diagnostics Grid */}
-              <div
-                className="p-3.5 rounded-xl border text-xs space-y-2 font-mono"
-                style={{
-                  backgroundColor: 'var(--color-bg)',
-                  borderColor: 'var(--color-border)'
-                }}
-              >
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>Model</span>
-                  <span className="font-semibold">{test?.generation_diagnostics?.modelUsed || 'gemini-3.5-flash-lite'}</span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>HTTP Status</span>
-                  <span>{test?.generation_diagnostics?.httpStatus ?? 'N/A'}</span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>finishReason</span>
-                  <span>{test?.generation_diagnostics?.finishReason ?? 'N/A'}</span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>Token Usage</span>
-                  <span>
-                    {test?.generation_diagnostics?.tokenUsage
-                      ? `Prompt: ${test.generation_diagnostics.tokenUsage.promptTokens ?? 0} | Cand: ${test.generation_diagnostics.tokenUsage.candidatesTokens ?? 0} | Total: ${test.generation_diagnostics.tokenUsage.totalTokens ?? 0}`
-                      : 'N/A'}
-                  </span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>Questions Returned</span>
-                  <span>{test?.generation_diagnostics?.questionsReturned ?? 0}</span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>Questions Verified</span>
-                  <span>{test?.generation_diagnostics?.questionsPassed ?? 0}</span>
-                </div>
-                <div className="flex justify-between py-0.5 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                  <span style={{ color: 'var(--color-text-muted)' }}>Reviewer</span>
-                  <span className="font-semibold">
-                    {test?.generation_diagnostics?.reviewerUsed === 'groq'
-                      ? `Groq (${test?.generation_diagnostics?.groqModelUsed || 'Auto'})`
-                      : test?.generation_diagnostics?.reviewerUsed === 'gemini'
-                        ? test?.generation_diagnostics?.groqUnavailable
-                          ? 'Gemini (Groq fallback)'
-                          : 'Gemini'
-                        : 'None'}
-                  </span>
-                </div>
-                {test?.generation_diagnostics?.groqFailureMessage && (
-                  <div className="flex justify-between py-0.5 border-b text-amber-500" style={{ borderColor: 'var(--color-border)' }}>
-                    <span>Groq Status</span>
-                    <span className="text-right text-[11px] max-w-[260px] truncate" title={test.generation_diagnostics.groqFailureMessage}>
-                      {test.generation_diagnostics.groqFailureMessage}
-                    </span>
-                  </div>
-                )}
-                {test?.generation_diagnostics?.flags && test.generation_diagnostics.flags.length > 0 && (
-                  <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--color-border)' }}>
-                    <span className="text-[11px] font-semibold text-amber-500 block">Quality notes:</span>
-                    <ul className="list-disc pl-4 space-y-1 text-[11px]" style={{ color: 'var(--color-text-soft)' }}>
-                      {(test.generation_diagnostics.flags as string[])
-                        .map((f: string) => formatQualityNote(f))
-                        .filter((note: string | null): note is string => Boolean(note))
-                        .map((note: string, nIdx: number) => (
-                          <li key={nIdx}>{note}</li>
-                        ))}
-                    </ul>
-                  </div>
-                )}
-                {test?.generation_diagnostics?.rejectionReasons && test.generation_diagnostics.rejectionReasons.length > 0 && (
-                  <div className="pt-2 border-t space-y-1" style={{ borderColor: 'var(--color-border)' }}>
-                    <span className="text-[11px] font-semibold text-red-500 block">Rejection Details:</span>
-                    <ul className="list-disc pl-4 space-y-0.5 text-[11px]" style={{ color: 'var(--color-text-soft)' }}>
-                      {test.generation_diagnostics.rejectionReasons.map((r: string, rIdx: number) => {
-                        const sanitized = !submitted
-                          ? r.replace(/\b(Main Idea|Inference|Paragraph Function|Tone & Attitude|Strengthen \/ Weaken|Detail & Logic|Vocabulary in Context)\b/gi, 'Question')
-                          : r;
-                        return <li key={rIdx}>{sanitized}</li>;
-                      })}
-                    </ul>
-                  </div>
-                )}
-              </div>
-
-              {/* Retry Error Alert */}
-              {regenError && (
+              return (
                 <div
-                  className="p-3 rounded-xl border text-xs leading-relaxed space-y-1"
+                  className="w-full max-w-2xl rounded-2xl border p-4 sm:p-6 shadow-2xl space-y-4 my-auto max-h-[90vh] overflow-y-auto touch-scroll"
                   style={{
-                    backgroundColor: 'var(--color-wrong-soft)',
-                    borderColor: 'var(--color-wrong)',
-                    color: 'var(--color-wrong)'
+                    backgroundColor: 'var(--color-surface)',
+                    borderColor: 'var(--color-border-strong)',
+                    color: 'var(--color-ink)'
                   }}
+                  onClick={(e) => e.stopPropagation()}
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="fallback-modal-title"
                 >
-                  <span className="font-bold flex items-center gap-1">
-                    <AlertCircle className="w-3.5 h-3.5" />
-                    Retry Unsuccessful:
-                  </span>
-                  <p>{regenError}</p>
-                  <p className="text-[11px] opacity-80">Existing questions remain active and unchanged.</p>
-                </div>
-              )}
-
-              {/* AI Retry Call to Action */}
-              {test?.generation_source === 'fallback' && (
-                <div
-                  className="p-3.5 rounded-xl border space-y-1.5 text-xs"
-                  style={{ backgroundColor: 'var(--color-surface-2)', borderColor: 'var(--color-border)' }}
-                >
-                  <p className="font-semibold text-sm" style={{ color: 'var(--color-ink)' }}>
-                    Do you want to regenerate questions with Gemini AI?
-                  </p>
-                  <p style={{ color: 'var(--color-text-muted)' }}>
-                    {hasGeminiKey
-                      ? 'Retries question synthesis using your configured Gemini key. If unsuccessful, your existing questions will be preserved.'
-                      : 'Add your free Google Gemini API key in Profile to enable AI synthesis.'}
-                  </p>
-                </div>
-              )}
-
-              {/* Action Buttons */}
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={handleCopyDiagnostics}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border cursor-pointer hover:opacity-80 transition-opacity"
-                  style={{
-                    backgroundColor: 'transparent',
-                    borderColor: 'var(--color-border)',
-                    color: 'var(--color-text-muted)'
-                  }}
-                >
-                  {copyFeedback ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copyFeedback ? 'Copied!' : 'Copy Details'}</span>
-                </button>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFallbackModalOpen(false)}
-                    className="px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer hover:opacity-80 transition-colors"
-                    style={{
-                      backgroundColor: 'transparent',
-                      borderColor: 'var(--color-border)',
-                      color: 'var(--color-text-muted)'
-                    }}
-                  >
-                    {test?.generation_source === 'fallback' ? 'Keep Current Questions' : 'Close'}
-                  </button>
-
-                  {test?.generation_source === 'fallback' && hasGeminiKey && (
+                  {/* Header */}
+                  <div className="flex items-center justify-between pb-3 border-b gap-2" style={{ borderColor: 'var(--color-border)' }}>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: isRuleFallback ? 'var(--color-warn-soft)' : 'var(--color-correct-soft)',
+                          color: isRuleFallback ? 'var(--color-warn)' : 'var(--color-correct)'
+                        }}
+                      >
+                        {isRuleFallback ? <AlertCircle className="w-5 h-5" /> : <CheckCircle2 className="w-5 h-5" />}
+                      </div>
+                      <div className="min-w-0">
+                        <h3 id="fallback-modal-title" className="font-display text-sm sm:text-base font-bold truncate">
+                          Generation Diagnostics
+                        </h3>
+                        <p className="text-[11px]" style={{ color: 'var(--color-text-muted)' }}>
+                          {submitted ? 'Post-submit full report' : 'Live report (answers hidden until submit)'}
+                        </p>
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={handleRegenerateWithAi}
-                      disabled={regenerating}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold rc-btn-primary cursor-pointer disabled:opacity-50"
+                      onClick={() => setFallbackModalOpen(false)}
+                      className="p-1.5 rounded-lg hover:opacity-75 cursor-pointer shrink-0"
+                      style={{ color: 'var(--color-text-soft)' }}
+                      aria-label="Close modal"
                     >
-                      <Sparkles className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin' : ''}`} />
-                      <span>{regenerating ? 'Generating...' : 'Regenerate with AI'}</span>
+                      <X className="w-5 h-5" />
                     </button>
+                  </div>
+
+                  {/* 1. Plain-Language Summary */}
+                  <div
+                    className="p-3.5 rounded-xl border text-xs leading-relaxed space-y-1"
+                    style={{
+                      backgroundColor: 'var(--color-surface-2)',
+                      borderColor: 'var(--color-border)'
+                    }}
+                  >
+                    <span
+                      className="font-semibold block uppercase tracking-wider text-[10px]"
+                      style={{ color: isRuleFallback ? 'var(--color-warn)' : 'var(--color-correct)' }}
+                    >
+                      Summary
+                    </span>
+                    <p className="text-xs sm:text-sm font-medium break-words" style={{ color: 'var(--color-ink)' }}>
+                      {summaryText}
+                    </p>
+                  </div>
+
+                  {/* 2. Models, Tokens & Reviewer Proof */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div
+                      className="p-3 rounded-xl border space-y-1.5"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="font-semibold uppercase tracking-wider text-[10px] block" style={{ color: 'var(--color-text-muted)' }}>
+                        Models &amp; Tokens
+                      </span>
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Gemini Model</span>
+                        <span className="font-mono font-semibold text-right break-all">{diag.modelUsed || 'gemini-3.5-flash-lite'}</span>
+                      </div>
+                      {diag.thinkingBudgetUsed ? (
+                        <div className="flex justify-between gap-2">
+                          <span style={{ color: 'var(--color-text-muted)' }}>Thinking Budget</span>
+                          <span className="font-mono">{diag.thinkingBudgetUsed} tok</span>
+                        </div>
+                      ) : null}
+                      {diag.groqModelUsed && (
+                        <div className="flex justify-between gap-2">
+                          <span style={{ color: 'var(--color-text-muted)' }}>Groq Model</span>
+                          <span className="font-mono font-semibold text-right break-all">{diag.groqModelUsed}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Total Time</span>
+                        <span className="font-mono">{diag.totalDurationMs !== undefined ? `${diag.totalDurationMs} ms` : 'N/A'}</span>
+                      </div>
+                      {diag.callUsages && diag.callUsages.length > 0 ? (
+                        <div className="pt-1.5 mt-1 border-t space-y-1 text-[11px] font-mono" style={{ borderColor: 'var(--color-border)' }}>
+                          {diag.callUsages.map((cu, cIdx) => (
+                            <div key={cIdx} className="flex flex-col">
+                              <span className="font-semibold" style={{ color: 'var(--color-ink)' }}>{cu.callName}</span>
+                              <span style={{ color: 'var(--color-text-muted)' }}>
+                                {cu.totalTokens !== undefined
+                                  ? `P:${cu.promptTokens ?? 0} | C:${cu.candidatesTokens ?? 0} | Tot:${cu.totalTokens}`
+                                  : 'Tokens: N/A'}
+                                {cu.durationMs !== undefined ? ` (${cu.durationMs}ms)` : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex justify-between gap-2 font-mono text-[11px]">
+                          <span style={{ color: 'var(--color-text-muted)' }}>Tokens</span>
+                          <span>
+                            {diag.tokenUsage
+                              ? `P:${diag.tokenUsage.promptTokens ?? 0} | C:${diag.tokenUsage.candidatesTokens ?? 0} | Tot:${diag.tokenUsage.totalTokens ?? 0}`
+                              : 'N/A'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className="p-3 rounded-xl border space-y-1.5"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="font-semibold uppercase tracking-wider text-[10px] block" style={{ color: 'var(--color-text-muted)' }}>
+                        Reviewer Proof
+                      </span>
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Reviewer</span>
+                        <span className="font-mono font-semibold">
+                          {(diag.reviewerProof?.reviewerUsed || diag.reviewerUsed || 'none') === 'groq'
+                            ? `Groq (${diag.groqModelUsed || 'Auto'})`
+                            : (diag.reviewerProof?.reviewerUsed || diag.reviewerUsed) === 'gemini'
+                            ? diag.groqUnavailable
+                              ? 'Gemini (Groq fallback)'
+                              : 'Gemini'
+                            : 'None'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Passage seen by reviewer</span>
+                        <span className="font-mono font-semibold">
+                          {diag.reviewerProof?.passageSeenByReviewer ? 'Yes (full)' : 'No'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Word count (sent / src)</span>
+                        <span className="font-mono">
+                          {diag.reviewerProof?.reviewerPassageWordCount ?? 0} / {diag.reviewerProof?.sourcePassageWordCount ?? diag.sourcePassageWordCount ?? test?.word_count ?? 0}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span style={{ color: 'var(--color-text-muted)' }}>Questions reviewed</span>
+                        <span className="font-mono">{diag.reviewerProof?.questionsReviewed ?? diag.questionsChecked ?? 0}</span>
+                      </div>
+                      {diag.reviewerProof?.optionsShortened && (
+                        <div className="text-[11px] font-medium" style={{ color: 'var(--color-warn)' }}>
+                          Options shortened to keep full passage within token limit.
+                        </div>
+                      )}
+                      {diag.groqFailureMessage && (
+                        <div className="pt-1 border-t text-[11px] break-words" style={{ borderColor: 'var(--color-border)', color: 'var(--color-warn)' }}>
+                          Groq note: {sanitize(diag.groqFailureMessage)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 3. Stage Timeline */}
+                  {diag.timeline && diag.timeline.length > 0 && (
+                    <div
+                      className="p-3 rounded-xl border space-y-2 text-xs"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="font-semibold uppercase tracking-wider text-[10px] block" style={{ color: 'var(--color-text-muted)' }}>
+                        Stage Timeline
+                      </span>
+                      <div className="space-y-1.5">
+                        {diag.timeline.map((st, sIdx) => (
+                          <div
+                            key={sIdx}
+                            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 py-1 border-b last:border-b-0 text-[11px]"
+                            style={{ borderColor: 'var(--color-border)' }}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="font-mono uppercase text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0"
+                                style={{ color: statusTone(st.status), backgroundColor: 'var(--color-surface-2)' }}
+                              >
+                                {st.status}
+                              </span>
+                              <span className="font-medium truncate">{st.label}</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
+                              <span>{st.durationMs}ms</span>
+                              {st.httpStatus ? <span>HTTP {st.httpStatus}</span> : null}
+                              {st.finishReason ? <span>{st.finishReason}</span> : null}
+                              {st.retries ? <span>retries:{st.retries}</span> : null}
+                              {st.timedOut ? <span style={{ color: 'var(--color-wrong)' }}>timeout</span> : null}
+                              {st.note ? <span className="font-sans break-words">— {sanitize(st.note)}</span> : null}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   )}
+
+                  {/* 4. Per-Question Report (Q1..QN + dropped) */}
+                  {diag.questionDetails && diag.questionDetails.length > 0 && (
+                    <div
+                      className="p-3 rounded-xl border space-y-2 text-xs"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="font-semibold uppercase tracking-wider text-[10px] block" style={{ color: 'var(--color-text-muted)' }}>
+                        Per-Question Status
+                      </span>
+                      <div className="space-y-2">
+                        {diag.questionDetails.map((qd, qIdx) => (
+                          <div
+                            key={qIdx}
+                            className="p-2.5 rounded-lg border space-y-1 text-[11px]"
+                            style={{ backgroundColor: 'var(--color-surface)', borderColor: 'var(--color-border)' }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-2 font-semibold">
+                                <span className="font-mono">{qd.finalNumber ? `Q${qd.finalNumber}` : `Dropped (${qd.id})`}</span>
+                                {submitted && qd.questionType ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--color-surface-2)', color: 'var(--color-text-muted)' }}>
+                                    {qd.questionType}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex items-center gap-2 font-mono text-[10px]">
+                                <span className="font-bold" style={{ color: statusTone(qd.status) }}>
+                                  {formatQuestionStatusLabel(qd.status)}
+                                </span>
+                                {qd.passedOn && qd.passedOn !== 'none' ? (
+                                  <span style={{ color: 'var(--color-text-muted)' }}>({qd.passedOn})</span>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {qd.issues && qd.issues.length > 0 ? (
+                              <ul className="list-disc pl-4 space-y-0.5" style={{ color: 'var(--color-text-soft)' }}>
+                                {qd.issues.map((iss, iIdx) => (
+                                  <li key={iIdx} className="break-words">
+                                    {sanitize(iss.plainText)}{' '}
+                                    <span className="font-mono text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
+                                      [{actionLabel(iss.action)}]
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p style={{ color: 'var(--color-text-muted)' }}>No issues detected.</p>
+                            )}
+
+                            {submitted && (qd.intendedLetter || qd.evidenceQuote || qd.reviewerQuote) ? (
+                              <div className="pt-1 mt-1 border-t space-y-0.5 font-mono text-[10px]" style={{ borderColor: 'var(--color-border)', color: 'var(--color-text-muted)' }}>
+                                {qd.intendedLetter ? (
+                                  <div>
+                                    Intended Key: <strong style={{ color: 'var(--color-ink)' }}>{qd.intendedLetter}</strong>
+                                    {qd.reviewerChosenLetter ? ` | Reviewer Chose: ${qd.reviewerChosenLetter}` : ''}
+                                  </div>
+                                ) : null}
+                                {qd.evidenceQuote ? (
+                                  <div className="font-sans break-words">
+                                    Evidence: &ldquo;{sanitize(qd.evidenceQuote)}&rdquo;
+                                  </div>
+                                ) : null}
+                                {qd.reviewerQuote ? (
+                                  <div className="font-sans break-words">
+                                    Reviewer quote: &ldquo;{sanitize(qd.reviewerQuote)}&rdquo;
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 5. Where It Went Wrong (shown ONLY when anything failed or needed repair) */}
+                  {diag.whereItWentWrong && diag.whereItWentWrong.length > 0 && (
+                    <div
+                      className="p-3 rounded-xl border space-y-1.5 text-xs"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="font-semibold uppercase tracking-wider text-[10px] block" style={{ color: 'var(--color-warn)' }}>
+                        Where It Went Wrong
+                      </span>
+                      <ol className="list-decimal pl-4 space-y-1 text-[11px]" style={{ color: 'var(--color-text-soft)' }}>
+                        {diag.whereItWentWrong.map((ev, eIdx) => {
+                          const formatted = formatStructuredFailureReason(ev, submitted, geminiKey);
+                          return (
+                            <li key={eIdx} className="break-words">
+                              <span className="font-mono font-semibold" style={{ color: 'var(--color-ink)' }}>
+                                [{ev.stage}{ev.questionId ? ` · ${ev.questionId}` : ''}]
+                              </span>{' '}
+                              {formatted.reasonText} &rarr; <span className="font-medium">{formatted.outcomeText}</span>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </div>
+                  )}
+
+                  {/* Quality Notes (if any legacy or soft flags present) */}
+                  {diag.flags && diag.flags.length > 0 && (
+                    <div
+                      className="p-3 rounded-xl border space-y-1 text-xs"
+                      style={{ backgroundColor: 'var(--color-bg)', borderColor: 'var(--color-border)' }}
+                    >
+                      <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--color-warn)' }}>
+                        Quality Notes
+                      </span>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px]" style={{ color: 'var(--color-text-soft)' }}>
+                        {(diag.flags as string[])
+                          .map((f: string) => formatQualityNote(f))
+                          .filter((note: string | null): note is string => Boolean(note))
+                          .map((note: string, nIdx: number) => (
+                            <li key={nIdx}>{note}</li>
+                          ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Retry Error Alert */}
+                  {regenError && (
+                    <div
+                      className="p-3 rounded-xl border text-xs leading-relaxed space-y-1"
+                      style={{
+                        backgroundColor: 'var(--color-wrong-soft)',
+                        borderColor: 'var(--color-wrong)',
+                        color: 'var(--color-wrong)'
+                      }}
+                    >
+                      <span className="font-bold flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        Retry Unsuccessful:
+                      </span>
+                      <p>{scrubSecret(regenError, geminiKey)}</p>
+                      <p className="text-[11px] opacity-80">Existing questions remain active and unchanged.</p>
+                    </div>
+                  )}
+
+                  {/* AI Retry Call to Action */}
+                  {test?.generation_source === 'fallback' && (
+                    <div
+                      className="p-3 rounded-xl border space-y-1 text-xs"
+                      style={{ backgroundColor: 'var(--color-surface-2)', borderColor: 'var(--color-border)' }}
+                    >
+                      <p className="font-semibold text-sm" style={{ color: 'var(--color-ink)' }}>
+                        Do you want to regenerate questions with Gemini AI?
+                      </p>
+                      <p style={{ color: 'var(--color-text-muted)' }}>
+                        {hasGeminiKey
+                          ? 'Retries question synthesis using your configured Gemini key. If unsuccessful, your existing questions will be preserved.'
+                          : 'Add your free Google Gemini API key in Profile to enable AI synthesis.'}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Action Buttons */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleCopyDiagnostics}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border cursor-pointer hover:opacity-80 transition-opacity"
+                      style={{
+                        backgroundColor: 'transparent',
+                        borderColor: 'var(--color-border)',
+                        color: 'var(--color-text-muted)'
+                      }}
+                    >
+                      {copyFeedback ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copyFeedback ? 'Copied!' : 'Copy Diagnostics'}</span>
+                    </button>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setFallbackModalOpen(false)}
+                        className="px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer hover:opacity-80 transition-colors"
+                        style={{
+                          backgroundColor: 'transparent',
+                          borderColor: 'var(--color-border)',
+                          color: 'var(--color-text-muted)'
+                        }}
+                      >
+                        {test?.generation_source === 'fallback' ? 'Keep Current Questions' : 'Close'}
+                      </button>
+
+                      {test?.generation_source === 'fallback' && hasGeminiKey && (
+                        <button
+                          type="button"
+                          onClick={handleRegenerateWithAi}
+                          disabled={regenerating}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold rc-btn-primary cursor-pointer disabled:opacity-50"
+                        >
+                          <Sparkles className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin' : ''}`} />
+                          <span>{regenerating ? 'Generating...' : 'Regenerate with AI'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
+              );
+            })()}
           </div>,
           document.body
         )}

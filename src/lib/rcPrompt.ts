@@ -1,7 +1,7 @@
-import type { QuestionPlan, QuestionSlot } from './questionPlan.ts';
-import { planQuestions } from './questionPlan.ts';
+import type { QuestionPlan, QuestionSlot, SubtypeCatalogItem } from './questionPlan.ts';
+import { planQuestions, QUESTION_CATALOG } from './questionPlan.ts';
 
-export const SYSTEM_INSTRUCTION = `You are a senior CAT VARC (IIM entrance) and GMAT Focus verbal question writer with ten years of experience writing reading comprehension sets. Your questions can only be answered by careful reading of the passage. Every question has exactly one defensible correct answer. Use only the passage and never rely on outside facts. Return only JSON that matches the schema.`;
+export const SYSTEM_INSTRUCTION = `You are a senior CAT VARC (IIM entrance) and GMAT Focus verbal question writer with ten years of experience writing reading comprehension sets. Your questions must be answerable solely by careful reading of the passage, with no outside knowledge. Every question must have exactly one defensible answer and realistic, tempting traps modeled on real CAT RC exams. Return only JSON that matches the schema.`;
 
 export interface BuildPromptParams {
   examType: 'CAT' | 'GMAT';
@@ -35,9 +35,37 @@ export function formatSlotsForPrompt(slots: QuestionSlot[]): string {
     .join('\n\n');
 }
 
+function pickExtraCandidateSubtypes(
+  effectivePlan: QuestionPlan,
+  extraCount: number
+): SubtypeCatalogItem[] {
+  const usedIds = new Set(effectivePlan.slots.map((s) => s.primary.id));
+  const preferredPool = QUESTION_CATALOG.filter(
+    (c) =>
+      !usedIds.has(c.id) &&
+      c.operation !== 'locate' &&
+      !c.flags.negative &&
+      !c.flags.vocab &&
+      !c.flags.global
+  );
+  const secondaryPool = QUESTION_CATALOG.filter(
+    (c) => !usedIds.has(c.id) && !c.flags.negative && !c.flags.vocab
+  );
+
+  const chosen: SubtypeCatalogItem[] = [];
+  for (const item of [...preferredPool, ...secondaryPool]) {
+    if (chosen.length >= extraCount) break;
+    if (!chosen.some((c) => c.id === item.id)) {
+      chosen.push(item);
+    }
+  }
+  return chosen;
+}
+
 export function buildUserPrompt({ examType, difficulty, passage, plan }: BuildPromptParams): string {
   const isGmat = examType === 'GMAT';
-  const numQuestions = isGmat ? '5 for GMAT' : '4 for CAT';
+  const candidateCount = isGmat ? 7 : 6;
+  const finalCount = isGmat ? 5 : 4;
   const optionsPerQ = isGmat ? '5 for GMAT, lettered from A to E' : '4 for CAT, lettered from A to D';
   const supportedDistractors = isGmat
     ? 'four options that the passage supports and one that it does not'
@@ -45,10 +73,18 @@ export function buildUserPrompt({ examType, difficulty, passage, plan }: BuildPr
 
   const effectivePlan = plan || planQuestions(examType, difficulty);
   const slotsFormatted = formatSlotsForPrompt(effectivePlan.slots);
+  const extraSubtypes = pickExtraCandidateSubtypes(effectivePlan, candidateCount - finalCount);
+  const extraSlotsFormatted = extraSubtypes
+    .map(
+      (sub, i) => `Candidate Slot ${effectivePlan.slots.length + i + 1} [SPARE CANDIDATE]:
+- Primary: "${sub.id}" (${sub.label}) — Hint: ${sub.stemHint}
+- Purpose: Extra backup candidate covering a distinct subtype in case any core slot fails review.`
+    )
+    .join('\n\n');
 
   return `EXAM: ${examType}
 DIFFICULTY: ${difficulty}
-QUESTIONS: ${numQuestions}
+CANDIDATE QUESTIONS TO GENERATE: ${candidateCount} (q1 to q${candidateCount}; we will select the best ${finalCount} after verification)
 OPTIONS PER QUESTION: ${optionsPerQ}
 
 PASSAGE:
@@ -65,42 +101,98 @@ STEP 1: ANALYSE THE PASSAGE (fill the 'analysis' field first, briefly)
 - relationships: up to 3 logical relationships between paragraphs or claims (e.g. "claim A in [first six words] is qualified by example B in [first six words]", "paragraph [first six words] gives a counter-argument to [first six words]")
 - deepSupported: boolean, true if the passage has enough depth to support at least one subtle-implication, assumption, tone or logical-relationship question
 
-QUESTION SET THEME
-Every question set should contain questions that require different cognitive operations. Avoid generating four questions that can be answered through direct paraphrasing. At least one question should require combining ideas from multiple paragraphs, and at least one should test a subtle implication, assumption, author position, or logical relationship when supported by the passage. Distractors must be plausible interpretations, not merely obviously incorrect statements.
+CAT RC QUALITY STANDARDS & QUESTION MIX
+- Answerable from the passage alone: zero outside knowledge, with strictly ONE defensible answer.
+- Diverse cognitive mix across the ${candidateCount} candidates: main idea or primary purpose, inference, author's attitude or tone, function of a paragraph or example, assumption or weaken/strengthen, and at most ONE detail-based ('locate') question in the core slots.
+- Respect the cognitive operations plan: at least 3 distinct operations, at least one [MULTI-PARAGRAPH] synthesis question, and at least one [DEEP] subtle-implication question (when supported).
+- Avoid making questions trivial direct-sentence paraphrases; test reasoning, synthesis, or authorial intent.
 
-Where an earlier rule and the theme section could conflict (such as distractor flaws), the theme section overrides: every wrong option must be a plausible interpretation, even if a flaw tag was chosen. A wrong option is NOT acceptable if it is absurd, off-topic, a plain negation of the correct option, a statement the passage contradicts in plain words, or wrong without needing the passage to see it.
-
-STEP 2: WRITE THE ASSIGNED QUESTIONS
-Write exactly one question per slot, in slot order. Each slot gives a subtype and two backups with a short stem hint. Use the subtype if the passage supports a good question of that kind. If it cannot (for example no word whose contextual meaning differs from its everyday meaning), use the first backup that works and set 'substituted' to true. Return 'subtypeId' for every question.
+STEP 2: WRITE ${candidateCount} CANDIDATE QUESTIONS (id "q1" to "q${candidateCount}")
+Write slots 1 to ${finalCount} matching the assigned slots (or Backup 1 / Backup 2 if the primary does not fit the passage, setting 'substituted': true). Then write extra spare candidates q${finalCount + 1}..q${candidateCount} using the spare candidate subtypes below. Return 'subtypeId' for every question.
 
 ASSIGNED SLOTS:
 ${slotsFormatted}
 
+${extraSlotsFormatted}
+
 Rules for questions:
 - Negative stems (EXCEPT, NOT, cannot be inferred, least likely) must have exactly ${supportedDistractors}.
-- Vocabulary questions must name a word or phrase that appears in the passage and offer options that are plausible meanings, with the passage's meaning as the only correct one.
-- When a paragraph is referred to, quote its first six words. Never use paragraph numbers or the symbol ¶.
+- Vocabulary questions must quote a word or phrase that appears verbatim in the passage and test its contextual meaning.
+- When referring to a paragraph, quote its first six words verbatim. NEVER use paragraph numbers or the symbol ¶.
+- Any phrase inside quotation marks in the stem MUST appear verbatim in the passage.
 
-STEP 3: WRITE THE OPTIONS
-- Exactly one option is correct and a careful reader can defend it from the text. Each of the other options is clearly wrong for a reason you can name.
-- Plausible distractors: Every wrong option must look attractive to someone who read quickly. It must use ideas and vocabulary from the passage. Do not use generic filler, nonsense, or obvious falsehoods. For each wrong option, fill 'tempting' (at most 15 words explaining why a careless reader might pick this option).
-- Direct-paraphrase limit: No more than 1 question (CAT) or 2 questions (GMAT) may be answered by matching a single sentence in the passage to a direct paraphrase in the option. The other questions must require synthesis, inference, or structural understanding.
-- Options are complete, parallel clauses of 12 to 30 words, paraphrased (never copied sentences from the passage) and of similar length. The correct answer must not be the longest option in more than one question.
-- Each wrong option has one flaw from this list: extreme (absolutes such as always, never, only, entirely), opposite (reverses the author's view), scope (a different topic or level than the passage or the question), distortion (a real detail twisted or half true), comparison (compares things the author never compares), causal (confuses cause and effect), irrelevant (true in the passage but does not answer this question). Each question uses at least two different flaws, and at most one 'irrelevant' option. Remember: the theme overrides flaws — every wrong option must remain a plausible interpretation.
-- Spread the correct letters across all positions. No letter is correct in more than two questions.
-- Never mention option letters, other options, 'all of the above', 'none of the above', 'both A and B', or any reference between options in an option text or an explanation.
-- Paraphrase and synonyms are allowed in options. Answering must never require outside knowledge.
+STEP 3: WRITE THE OPTIONS & CAT TRAPS
+- Options must be grammatically parallel, complete clauses of similar length (~12 to 28 words each). The correct option MUST be a true paraphrase (not a copied passage sentence) and must NOT systematically be the longest option.
+- Real CAT trap patterns for wrong options: use genuine pitfalls — extreme (absolutes like always/never/only), scope shift (too broad/narrow), distortion (half-true claim paired with a wrong twist), opposite/reversal, true-in-passage-but-does-not-answer-this-question ('irrelevant'), causal confusion, comparison, or plausible outside knowledge.
+- Genuinely tempting: At least TWO wrong options per question must look genuinely attractive to a careful aspirant reading under time pressure (avoid silly, absurd, or obviously false filler).
+- 'tempting' field (REQUIRED on EVERY option):
+  - For EVERY WRONG option: write 5 to 15 words explaining why a careful reader under time pressure might pick it.
+  - For the CORRECT option: set 'tempting' to empty string "".
+- Spread correct letters across A..${isGmat ? 'E' : 'D'}. No letter should be correct in more than two selected questions.
+- NEVER mention option letters, other options, 'all of the above', 'none of the above', or 'both A and B' in any option text or explanation.
 
-DIFFICULTY
-- Standard: the questions are direct and the wrong options are clearly off.
-- Challenging: in at least half the questions two options look plausible and the right one needs careful reading of qualifiers and scope.
-- Brutal: most questions have competing options that are each partly true. The key needs information from different parts of the passage, or a subtle shift of scope, degree or cause. Do not make the language harder, make the thinking harder. A negative stem alone does not make a question hard.
-
-EXPLANATIONS AND EVIDENCE
-- 'evidence': OPTIONAL. If one phrase copied exactly from the passage decides the answer, copy it (at most 25 words). For questions about the whole passage, tone, structure or inference, where no single phrase decides it, return an empty string. Never paraphrase inside the evidence field.
-- For every option write one or two sentences. Correct option: where and how the passage supports it. Wrong options: set 'flawTag' and explain precisely why it fails, using the passage's wording.
+EXPLANATIONS AND EXACT PASSAGE EVIDENCE
+- 'evidence' (REQUIRED on EVERY question): Copy ONE contiguous phrase or sentence EXACTLY VERBATIM from the passage (at most 30 words, non-empty) that supports the correct answer. Never paraphrase or alter words inside 'evidence'.
+- 'explanation' (REQUIRED on EVERY option): 1 to 2 sentences explaining why the option is right (for the key) or which specific trap/flaw makes it wrong (for distractors, paired with 'flawTag').
 
 Return JSON only.`;
+}
+
+export interface TargetedRegenParams {
+  examType: 'CAT' | 'GMAT';
+  difficulty: 'Standard' | 'Challenging' | 'Brutal';
+  passage: string;
+  missingCount: number;
+  neededSubtypes: SubtypeCatalogItem[];
+  avoidStems: string[];
+  avoidSubtypeIds: string[];
+}
+
+export function buildTargetedRegenPrompt({
+  examType,
+  difficulty,
+  passage,
+  missingCount,
+  neededSubtypes,
+  avoidStems,
+  avoidSubtypeIds
+}: TargetedRegenParams): string {
+  const isGmat = examType === 'GMAT';
+  const optionsPerQ = isGmat ? '5 for GMAT, lettered from A to E' : '4 for CAT, lettered from A to D';
+
+  const slotList = neededSubtypes
+    .slice(0, missingCount)
+    .map(
+      (s, i) => `Replacement ${i + 1}:
+- Primary subtypeId: "${s.id}" (${s.label}) — Hint: ${s.stemHint}`
+    )
+    .join('\n\n');
+
+  return `EXAM: ${examType}
+DIFFICULTY: ${difficulty}
+TASK: Generate ${missingCount} NEW replacement RC question(s) for missing slots.
+OPTIONS PER QUESTION: ${optionsPerQ}
+
+PASSAGE:
+${passage}
+
+NEEDED REPLACEMENT SLOTS:
+${slotList}
+
+AVOID DUPLICATING THESE EXISTING STEMS OR SUBTYPES:
+- Avoid subtypeIds: ${avoidSubtypeIds.join(', ') || 'none'}
+- Avoid stems: ${avoidStems.map((s) => `"${s.slice(0, 90)}"`).join(' | ') || 'none'}
+
+REQUIREMENTS:
+1. Answerable strictly from the passage with ONE defensible answer.
+2. Parallel options of similar length (~12 to 28 words); correct option must be a paraphrase, not a copied sentence or systematically the longest.
+3. No paragraph numbers or ¶ symbols; any quoted phrase in the stem must exist verbatim in the passage.
+4. No cross-option references (no option letters, 'all of the above', 'both', etc.).
+5. Provide 'evidence': an EXACT verbatim passage quote (max 30 words, non-empty) supporting the answer.
+6. Provide 'tempting' on every option: non-empty (at most 15 words) for every wrong option, "" for the correct option.
+7. Include 'flawTag' and clear 'explanation' for every option, and valid 'subtypeId'.
+
+Return JSON matching the schema with key "questions".`;
 }
 
 export const GENERATION_JSON_SCHEMA = {
@@ -165,7 +257,10 @@ export const GENERATION_JSON_SCHEMA = {
           substituted: { type: 'BOOLEAN', description: 'true if a backup was used instead of primary' },
           stem: { type: 'STRING' },
           correctLetter: { type: 'STRING', enum: ['A', 'B', 'C', 'D', 'E'] },
-          evidence: { type: 'STRING', description: 'Optional verbatim phrase from passage, or empty string' },
+          evidence: {
+            type: 'STRING',
+            description: 'Exact verbatim quote copied from the passage (max 30 words) supporting the correct option'
+          },
           paragraphsNeeded: {
             type: 'ARRAY',
             items: { type: 'STRING' },
@@ -180,13 +275,16 @@ export const GENERATION_JSON_SCHEMA = {
                 text: { type: 'STRING' },
                 explanation: { type: 'STRING' },
                 flawTag: { type: 'STRING', description: 'extreme, opposite, scope, distortion, comparison, causal, irrelevant' },
-                tempting: { type: 'STRING', description: 'At most 15 words explaining why a careless reader might pick this option' }
+                tempting: {
+                  type: 'STRING',
+                  description: 'For wrong options: up to 15 words why a careless reader might pick it. For correct option: empty string "".'
+                }
               },
-              required: ['letter', 'text', 'explanation']
+              required: ['letter', 'text', 'explanation', 'tempting']
             }
           }
         },
-        required: ['id', 'subtypeId', 'stem', 'correctLetter', 'options']
+        required: ['id', 'subtypeId', 'stem', 'correctLetter', 'evidence', 'options']
       }
     }
   },

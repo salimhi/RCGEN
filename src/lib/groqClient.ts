@@ -1,7 +1,7 @@
 import { GROQ_BASE_URL, GROQ_CALL_TIMEOUT_MS } from '../config.ts';
 import {
   REVIEWER_SYSTEM_INSTRUCTION,
-  buildReviewerPrompt,
+  buildCheckedReviewerPrompt,
   parseReviewerOutput,
   type ReviewerQuestionInput,
   type ReviewerQuestionResult
@@ -35,6 +35,28 @@ export function scrubSecret(text: string, apiKey?: string): string {
   return out.replace(/gsk_[0-9A-Za-z]{20,}/g, '[REDACTED]').replace(/AIza[0-9A-Za-z-_]{20,}/g, '[REDACTED]');
 }
 
+function parseGroqRetryAfterSeconds(headerVal: string | null | undefined): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Math.max(0, Number(trimmed));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, (dateMs - Date.now()) / 1000);
+  }
+  return undefined;
+}
+
+function isDailyCap429(errText: string, retryAfterSeconds?: number): boolean {
+  if (retryAfterSeconds !== undefined && retryAfterSeconds > 60) {
+    return true;
+  }
+  return /tokens\s+per\s+day|requests\s+per\s+day|\bTPD\b|\bRPD\b|daily\s+(?:token|request|limit|quota|cap)|try\s+again\s+in\s+\d+\s*(?:m|min|minute|h|hr|hour)/i.test(
+    errText || ''
+  );
+}
+
 // Module-level in-memory state: remembers if Groq failed during this browser session
 let groqSessionFailed = false;
 
@@ -58,6 +80,7 @@ export interface GroqReviewOptions {
   signal?: AbortSignal;
   examType?: 'CAT' | 'GMAT';
   isAutoMode?: boolean;
+  deadlineAt?: number;
 }
 
 export interface GroqTestResult {
@@ -422,13 +445,23 @@ export async function testGroqKey(
  * Retries without reasoning parameters if Groq answers HTTP 400 mentioning reasoning.
  * Handles finish_reason "length" with a retry at higher token limit.
  */
+interface GroqChatCallResult {
+  content: string;
+  usage?: {
+    promptTokens?: number;
+    candidatesTokens?: number;
+    totalTokens?: number;
+  };
+}
+
 async function callGroqChat(
   apiKey: string,
   model: string,
   userPrompt: string,
   userSignal?: AbortSignal,
-  maxTokens: number = 3072
-): Promise<string> {
+  maxTokens: number = 3072,
+  deadlineAt?: number
+): Promise<GroqChatCallResult> {
   if (!isUsableGroqChatModel(model)) {
     const error: any = new Error(`Model "${model}" is not a usable chat model on Groq.`);
     error.httpStatus = 400;
@@ -436,14 +469,33 @@ async function callGroqChat(
     throw error;
   }
 
+  if (userSignal?.aborted) {
+    throw new Error('User aborted generation');
+  }
+
+  const remainingMs = deadlineAt !== undefined ? deadlineAt - Date.now() : GROQ_CALL_TIMEOUT_MS;
+  if (remainingMs <= 0) {
+    const deadlineErr: any = new Error('Time budget reached before calling Groq API.');
+    deadlineErr.name = 'AbortError';
+    deadlineErr.isDeadlineTimeout = true;
+    throw deadlineErr;
+  }
+  const effectiveTimeoutMs = Math.max(1, Math.min(GROQ_CALL_TIMEOUT_MS, remainingMs));
+  const clampedByDeadline = deadlineAt !== undefined && remainingMs <= GROQ_CALL_TIMEOUT_MS;
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
-    controller.abort(new Error(`Groq API request timed out after ${GROQ_CALL_TIMEOUT_MS / 1000}s`));
-  }, GROQ_CALL_TIMEOUT_MS);
+    const timeoutErr: any = new Error(
+      `Groq API request timed out after ${(effectiveTimeoutMs / 1000).toFixed(1).replace(/\.0$/, '')}s`
+    );
+    timeoutErr.name = 'AbortError';
+    if (clampedByDeadline) timeoutErr.isDeadlineTimeout = true;
+    controller.abort(timeoutErr);
+  }, effectiveTimeoutMs);
 
   const abortHandler = () => {
     clearTimeout(timeoutId);
-    controller.abort(new Error('User aborted'));
+    controller.abort(new Error('User aborted generation'));
   };
 
   if (userSignal) userSignal.addEventListener('abort', abortHandler, { once: true });
@@ -526,6 +578,18 @@ async function callGroqChat(
       const scrubbed = scrubSecret(errText.slice(0, 200), apiKey);
       const error: any = new Error(scrubbed || `Groq API error (HTTP ${res.status})`);
       error.httpStatus = res.status;
+      if (res.status === 413) {
+        error.isFreeTierLimit = true;
+        error.friendlyGroqMessage = "Groq's free-tier limit was reached";
+      } else if (res.status === 429) {
+        const retrySec = parseGroqRetryAfterSeconds(res.headers?.get?.('retry-after'));
+        error.retryAfterSeconds = retrySec;
+        if (isDailyCap429(errText, retrySec)) {
+          error.isDailyCap429 = true;
+          error.isFreeTierLimit = true;
+          error.friendlyGroqMessage = "Groq's free-tier limit was reached";
+        }
+      }
       throw error;
     }
 
@@ -533,12 +597,19 @@ async function callGroqChat(
     const choice = data?.choices?.[0];
     const finishReason = choice?.finish_reason;
     const content = choice?.message?.content;
+    const usage = data?.usage
+      ? {
+          promptTokens: data.usage.prompt_tokens,
+          candidatesTokens: data.usage.completion_tokens,
+          totalTokens: data.usage.total_tokens
+        }
+      : undefined;
 
     // Check for token limit exhaustion (finish_reason: length)
     if (finishReason === 'length' || (!content && finishReason === 'length')) {
       if (maxTokens < 6144) {
         // Retry once with a higher token limit
-        return await callGroqChat(apiKey, model, userPrompt, userSignal, 6144);
+        return await callGroqChat(apiKey, model, userPrompt, userSignal, 6144, deadlineAt);
       }
       const tokenError: any = new Error('Groq response reached maximum completion token limit before completing.');
       tokenError.finishReason = 'MAX_TOKENS';
@@ -550,16 +621,23 @@ async function callGroqChat(
     if (!content) {
       throw new Error('Groq returned an empty response');
     }
-    return content;
+    return { content, usage };
   } catch (err: any) {
     clearTimeout(timeoutId);
     if (userSignal) userSignal.removeEventListener('abort', abortHandler);
+    if (userSignal?.aborted || /User aborted/i.test(err?.message || '')) {
+      throw new Error('User aborted generation');
+    }
+    if (err?.isDeadlineTimeout || (deadlineAt !== undefined && Date.now() >= deadlineAt && err?.name === 'AbortError')) {
+      err.isDeadlineTimeout = true;
+    }
     throw err;
   }
 }
 
 /**
  * Runs the blind review pass via Groq.
+ * Verifies the FULL passage is included (matching source word count).
  * In Auto mode only, if the first model returns 429, tries the next usable model in Auto order once.
  * An explicitly chosen model never moves to another model.
  * Retries once ONLY on malformed JSON or token limit.
@@ -567,7 +645,7 @@ async function callGroqChat(
 export async function reviewQuestionsWithGroq(
   options: GroqReviewOptions
 ): Promise<ReviewerQuestionResult[]> {
-  const { apiKey, passage, inputs, model = GROQ_MODEL_DEFAULT, signal, examType, isAutoMode } = options;
+  const { apiKey, passage, inputs, model = GROQ_MODEL_DEFAULT, signal, examType, isAutoMode, deadlineAt } = options;
   const isAuto = !model || model.trim().toLowerCase() === 'auto' || Boolean(isAutoMode);
   const modelsTried: string[] = [];
 
@@ -583,12 +661,36 @@ export async function reviewQuestionsWithGroq(
     throw error;
   }
 
-  const userPrompt = buildReviewerPrompt(passage, inputs, examType);
+  const checkedPrompt = buildCheckedReviewerPrompt(passage, inputs, examType);
+  if (!checkedPrompt.passageIncludedFull) {
+    throw new Error(
+      `Reviewer passage word count mismatch (${checkedPrompt.reviewerPassageWordCount} vs ${checkedPrompt.sourcePassageWordCount}).`
+    );
+  }
+  const userPrompt = checkedPrompt.prompt;
 
-  let rawJson: string;
+  let chatRes: GroqChatCallResult;
   try {
-    rawJson = await callGroqChat(apiKey, currentModel, userPrompt, signal);
+    chatRes = await callGroqChat(apiKey, currentModel, userPrompt, signal, 3072, deadlineAt);
   } catch (err: any) {
+    if (signal?.aborted || /User aborted/i.test(err?.message || '')) {
+      throw new Error('User aborted generation');
+    }
+    if (err?.isDeadlineTimeout) {
+      throw err;
+    }
+    if (err?.isFreeTierLimit || err?.httpStatus === 413 || err?.isDailyCap429) {
+      if (err.httpStatus === 429) {
+        const cooldownMs =
+          err.retryAfterSeconds !== undefined
+            ? Math.max(60_000, Math.round(err.retryAfterSeconds * 1000))
+            : 3_600_000;
+        markModelRateLimited(currentModel, cooldownMs);
+      }
+      err.modelsTried = modelsTried;
+      err.groqModel = currentModel;
+      throw err;
+    }
     if (err.httpStatus === 429 && isAuto) {
       markModelRateLimited(currentModel, 60_000);
       const nextCandidate = resolveAutoGroqModel(getSessionLiveModels(), [currentModel]);
@@ -596,7 +698,7 @@ export async function reviewQuestionsWithGroq(
         currentModel = nextCandidate;
         modelsTried.push(currentModel);
         try {
-          rawJson = await callGroqChat(apiKey, currentModel, userPrompt, signal);
+          chatRes = await callGroqChat(apiKey, currentModel, userPrompt, signal, 3072, deadlineAt);
         } catch (retryErr: any) {
           if (retryErr.httpStatus === 429) {
             markModelRateLimited(currentModel, 60_000);
@@ -622,21 +724,36 @@ export async function reviewQuestionsWithGroq(
 
   let results: ReviewerQuestionResult[];
   try {
-    results = parseReviewerOutput(rawJson);
+    results = parseReviewerOutput(chatRes.content);
   } catch {
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      const deadlineErr: any = new Error('Time budget reached before Groq JSON retry.');
+      deadlineErr.isDeadlineTimeout = true;
+      throw deadlineErr;
+    }
     // Retry once on malformed JSON
-    const retryJson = await callGroqChat(
+    const retryChat = await callGroqChat(
       apiKey,
       currentModel,
       userPrompt + '\n\nIMPORTANT: Return valid JSON matching the schema.',
-      signal
+      signal,
+      3072,
+      deadlineAt
     );
-    results = parseReviewerOutput(retryJson);
+    chatRes = retryChat;
+    results = parseReviewerOutput(retryChat.content);
   }
 
   const returnList: any = results;
   returnList.modelsTried = modelsTried;
   returnList.modelUsed = currentModel;
+  returnList.usage = chatRes.usage;
+  returnList.promptStats = {
+    sourcePassageWordCount: checkedPrompt.sourcePassageWordCount,
+    reviewerPassageWordCount: checkedPrompt.reviewerPassageWordCount,
+    passageIncludedFull: checkedPrompt.passageIncludedFull,
+    optionsShortened: checkedPrompt.optionsShortened
+  };
 
   return returnList;
 }
