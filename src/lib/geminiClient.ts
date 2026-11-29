@@ -1632,7 +1632,7 @@ export async function generateRcQuestions(
     const rigorFocusNote = buildRigorFocusNote('rule_based');
     const summary =
       engine === 'algorithm'
-        ? `Rule-based engine generated ${algoQuestions.length} questions directly. ${rigorFocusNote}`
+        ?`Rule-based engine generated ${algoQuestions.length} questions directly. ${rigorFocusNote}`
         : `No Gemini API key was provided, so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`;
 
     const questionDetails: DiagnosticsQuestionEntry[] = algoQuestions.map((q, idx) => ({
@@ -2248,7 +2248,7 @@ export async function generateRcQuestions(
     diagnostics.whereItWentWrong = whereItWentWrong;
     diagnostics.reviewerProof = reviewerProof;
     diagnostics.summary = timeBudgetReached
-      ? `Time budget reached before AI questions were ready, so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`
+      ?`Time budget reached before AI questions were ready, so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`
       : `Gemini could not be reached (${geminiGenFailedMsg || 'request error'}), so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`;
     diagnostics.questionDetails = algoQuestions.map((q, idx) => ({
       id: q.id,
@@ -2858,10 +2858,10 @@ export async function generateRcQuestions(
     const avoidStems = [...reviewedPool, ...unreviewedPool].map((c) => c.question.stem);
     const targetFocus =
       examType === 'CAT' &&
-      (focusMode === 'Inference & Implicit Logic' || focusMode === 'Inference & Logic Heavy')
+        (focusMode === 'Inference & Implicit Logic' || focusMode === 'Inference & Logic Heavy')
         ? ('INFERENCE' as const)
         : examType === 'CAT' &&
-            (focusMode === 'Main Idea & Structure' || focusMode === 'Argument Structure')
+          (focusMode === 'Main Idea & Structure' || focusMode === 'Argument Structure')
           ? ('STRUCTURE' as const)
           : null;
     const allowedUnused = QUESTION_CATALOG.filter(
@@ -2869,23 +2869,23 @@ export async function generateRcQuestions(
     );
     const orderedAllowed = targetFocus
       ? [
-          ...allowedUnused.filter(
-            (c) => getSubtypeFocusFamily(c.id) === targetFocus && !c.flags.vocab && c.operation !== 'locate'
-          ),
-          ...allowedUnused.filter(
-            (c) => getSubtypeFocusFamily(c.id) === targetFocus && (c.flags.vocab || c.operation === 'locate')
-          ),
-          ...allowedUnused.filter(
-            (c) => getSubtypeFocusFamily(c.id) !== targetFocus && !c.flags.vocab && c.operation !== 'locate'
-          ),
-          ...allowedUnused.filter(
-            (c) => getSubtypeFocusFamily(c.id) !== targetFocus && (c.flags.vocab || c.operation === 'locate')
-          )
-        ]
+        ...allowedUnused.filter(
+          (c) => getSubtypeFocusFamily(c.id) === targetFocus && !c.flags.vocab && c.operation !== 'locate'
+        ),
+        ...allowedUnused.filter(
+          (c) => getSubtypeFocusFamily(c.id) === targetFocus && (c.flags.vocab || c.operation === 'locate')
+        ),
+        ...allowedUnused.filter(
+          (c) => getSubtypeFocusFamily(c.id) !== targetFocus && !c.flags.vocab && c.operation !== 'locate'
+        ),
+        ...allowedUnused.filter(
+          (c) => getSubtypeFocusFamily(c.id) !== targetFocus && (c.flags.vocab || c.operation === 'locate')
+        )
+      ]
       : [
-          ...allowedUnused.filter((c) => !c.flags.vocab && c.operation !== 'locate'),
-          ...allowedUnused.filter((c) => c.flags.vocab || c.operation === 'locate')
-        ];
+        ...allowedUnused.filter((c) => !c.flags.vocab && c.operation !== 'locate'),
+        ...allowedUnused.filter((c) => c.flags.vocab || c.operation === 'locate')
+      ];
     const neededSubtypes = orderedAllowed.slice(0, missingBeforeRegen);
 
     const regenPrompt = buildTargetedRegenPrompt({
@@ -3394,7 +3394,7 @@ export async function generateRcQuestions(
   let summary = '';
   if (assemblyMode === 'rule_based') {
     summary = timeBudgetReached
-      ? `Time budget reached before usable AI questions completed, so ${finalShuffled.length} rule-based questions were used. ${rigorFocusNote}`
+      ?`Time budget reached before usable AI questions completed, so ${finalShuffled.length} rule-based questions were used. ${rigorFocusNote}`
       : `Gemini could not complete usable questions, so ${finalShuffled.length} rule-based questions were used. ${rigorFocusNote}`;
   } else if (assemblyMode === 'hybrid') {
     const aiParts: string[] = [];
@@ -3494,11 +3494,11 @@ const QUESTION_TYPE_REGEX = new RegExp(
   'giu'
 );
 const SUBTYPE_ID_REGEX = new RegExp(
-  `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_IDS_SORTED})(?![\\p{L}\\p{N}_])`,
+    `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_IDS_SORTED})(?![\\p{L}\\p{N}_])`,
   'giu'
 );
 const SUBTYPE_LABEL_REGEX = new RegExp(
-  `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_LABELS_SORTED})(?![\\p{L}\\p{N}_])`,
+    `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_LABELS_SORTED})(?![\\p{L}\\p{N}_])`,
   'giu'
 );
 const SUBTYPE_FIELD_REGEX = /\b(subtypeId|subtype)\s*[:=]\s*["']?[a-z_]+["']?/gi;
@@ -3744,7 +3744,7 @@ export function formatDiagnosticsCopyText(
     `Label: ${formatAssemblyBadgeLabel(test)}`,
     `Summary: ${summary}`,
     `Source: ${test.generation_source || 'N/A'}${diag.assemblyMode ? ` (${diag.assemblyMode})` : ''}`,
-    `Total Time: ${diag.totalDurationMs !== undefined ? `${diag.totalDurationMs} ms` : 'N/A'}`,
+      `Total Time: ${diag.totalDurationMs !== undefined ? `${diag.totalDurationMs} ms` : 'N/A'}`,
     ...(diag.rigorFocusNote ? [`Rigor & Focus: ${sanitize(diag.rigorFocusNote)}`] : [])
   ];
 
@@ -3826,8 +3826,8 @@ export function formatDiagnosticsCopyText(
       const issueStr =
         qd.issues && qd.issues.length > 0
           ? qd.issues
-              .map((i) => `${sanitize(submitted && i.postSubmitDetail ? i.postSubmitDetail : i.plainText)} -> ${i.action}`)
-              .join('; ')
+            .map((i) => `${sanitize(submitted && i.postSubmitDetail ? i.postSubmitDetail : i.plainText)} -> ${i.action}`)
+            .join('; ')
           : 'No issues';
       lines.push(`- ${qLabel}${typeLabel}: ${formatQuestionStatusLabel(qd.status)}${passInfo} — ${issueStr}`);
       if (submitted) {

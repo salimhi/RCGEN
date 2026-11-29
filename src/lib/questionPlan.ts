@@ -696,25 +696,25 @@ export function forceValidPlan(
   // Deterministic catalog items meeting 100% of constraints
   const primaries: SubtypeCatalogItem[] = isGmat
     ? [
-        SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
-        SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
-        thirdSlot,
-        SUBTYPE_BY_ID.get('attitude')!,        // interpret
-        SUBTYPE_BY_ID.get('strengthen')!       // evaluate, deep, multi-eligible, GMAT SW
-      ]
+      SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
+      SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
+      thirdSlot,
+      SUBTYPE_BY_ID.get('attitude')!,        // interpret
+      SUBTYPE_BY_ID.get('strengthen')!       // evaluate, deep, multi-eligible, GMAT SW
+    ]
     : focusMode === 'Inference & Implicit Logic'
       ? [
-          SUBTYPE_BY_ID.get('can_be_inferred')!,
-          SUBTYPE_BY_ID.get('author_agrees')!,
-          SUBTYPE_BY_ID.get('central_idea')!,
-          SUBTYPE_BY_ID.get('strengthen')!
-        ]
+        SUBTYPE_BY_ID.get('can_be_inferred')!,
+        SUBTYPE_BY_ID.get('author_agrees')!,
+        SUBTYPE_BY_ID.get('central_idea')!,
+        SUBTYPE_BY_ID.get('strengthen')!
+      ]
       : [
-          SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
-          SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
-          thirdSlot,
-          SUBTYPE_BY_ID.get('attitude')!         // interpret
-        ];
+    SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
+    SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
+    thirdSlot,
+    SUBTYPE_BY_ID.get('attitude')!         // interpret
+  ];
 
   const shuffledPrimaries = shuffleArray(primaries, rng);
   const slots: QuestionSlot[] = [];
@@ -821,7 +821,7 @@ export function planQuestions(
       // For GMAT, exactly one slot must come from Strengthen / Weaken
       if (isGmat) {
         const swGroup = QUESTION_CATALOG.filter(
-          (c) => c.archetype === 'Strengthen / Weaken' && isSubtypeAllowedForMode(c, exam, activeDiffParam, activeFocusParam)
+            (c) => c.archetype === 'Strengthen / Weaken' && isSubtypeAllowedForMode(c, exam, activeDiffParam, activeFocusParam)
         );
         primaries.push(weightedDraw(swGroup, exam, rng, activeFocusParam));
       }
@@ -910,7 +910,56 @@ export function planQuestions(
       let backup2: SubtypeCatalogItem;
 
       if (isGmatSwSlot) {
-        if (difficulty === 'Brutal') {
+          if (difficulty === 'Brutal') {
+            if (backupCandidates.length < 2) {
+              backupsValid = false;
+              break;
+            }
+            backup1 = weightedDraw(backupCandidates, exam, rng, activeFocusParam);
+            const remainingCandidates = backupCandidates.filter(
+              (c) => c.id !== backup1.id && c.archetype !== primary.archetype
+            );
+            if (remainingCandidates.length === 0) {
+              backupsValid = false;
+              break;
+            }
+            backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
+          } else {
+            // Spec rule: "for GMAT exactly one slot from the Strengthen / Weaken group (backup: according_to)"
+            const accTo = SUBTYPE_BY_ID.get('according_to')!;
+            backup1 = accTo;
+            const remainingCandidates = backupCandidates.filter(
+              (c) => c.id !== backup1.id && c.archetype !== primary.archetype
+            );
+            if (remainingCandidates.length === 0) {
+              backupsValid = false;
+              break;
+            }
+            backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
+          }
+        } else {
+          // If primary is deep, prioritize backups that are also deep
+          if (isPrimaryDeep) {
+            const deepCandidates = backupCandidates.filter((cand) => DEEP_SUBTYPES.has(cand.id));
+            if (deepCandidates.length >= 2) {
+              backupCandidates = deepCandidates;
+            }
+          }
+
+          // Focus-aware backups (CAT only when focus != Balanced)
+          const targetFam =
+            exam === 'CAT' && activeFocusParam === 'Inference & Implicit Logic'
+              ? 'INFERENCE'
+              : exam === 'CAT' && activeFocusParam === 'Main Idea & Structure'
+                ? 'STRUCTURE'
+                : null;
+          if (targetFam) {
+            const famCandidates = backupCandidates.filter((cand) => getSubtypeFocusFamily(cand.id) === targetFam);
+            if (famCandidates.length >= 2) {
+              backupCandidates = famCandidates;
+            }
+          }
+
           if (backupCandidates.length < 2) {
             backupsValid = false;
             break;
@@ -924,196 +973,147 @@ export function planQuestions(
             break;
           }
           backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
-        } else {
-          // Spec rule: "for GMAT exactly one slot from the Strengthen / Weaken group (backup: according_to)"
-          const accTo = SUBTYPE_BY_ID.get('according_to')!;
-          backup1 = accTo;
-          const remainingCandidates = backupCandidates.filter(
-            (c) => c.id !== backup1.id && c.archetype !== primary.archetype
-          );
-          if (remainingCandidates.length === 0) {
-            backupsValid = false;
-            break;
-          }
-          backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
         }
+
+        slots.push({
+          slotIndex: i,
+          primary,
+          backups: [backup1, backup2],
+          operation: primary.operation || SUBTYPE_OPERATIONS[primary.id] || 'infer'
+        });
+      }
+
+      if (!backupsValid || slots.length !== targetCount) continue;
+
+      // 3. Flag exactly 1 slot multiParagraph (preferring deep) and flag deep slot
+      const deepEligible = slots.filter(
+        (s) => MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES.has(s.primary.id) && DEEP_SUBTYPES.has(s.primary.id)
+      );
+      const allEligible = slots.filter((s) => MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES.has(s.primary.id));
+      const chosenMultiSlot = deepEligible.length > 0
+        ? deepEligible[Math.floor(rng() * deepEligible.length)]
+        : allEligible[Math.floor(rng() * allEligible.length)] || slots[0];
+
+      chosenMultiSlot.multiParagraph = true;
+
+      // Flag deep slot: if multiParagraph slot is deep, flag it; otherwise flag the deep slot
+      if (DEEP_SUBTYPES.has(chosenMultiSlot.primary.id)) {
+        chosenMultiSlot.deep = true;
       } else {
-        // If primary is deep, prioritize backups that are also deep
-        if (isPrimaryDeep) {
-          const deepCandidates = backupCandidates.filter((cand) => DEEP_SUBTYPES.has(cand.id));
-          if (deepCandidates.length >= 2) {
-            backupCandidates = deepCandidates;
-          }
-        }
-
-        // Focus-aware backups (CAT only when focus != Balanced)
-        const targetFam =
-          exam === 'CAT' && activeFocusParam === 'Inference & Implicit Logic'
-            ? 'INFERENCE'
-            : exam === 'CAT' && activeFocusParam === 'Main Idea & Structure'
-              ? 'STRUCTURE'
-              : null;
-        if (targetFam) {
-          const famCandidates = backupCandidates.filter((cand) => getSubtypeFocusFamily(cand.id) === targetFam);
-          if (famCandidates.length >= 2) {
-            backupCandidates = famCandidates;
-          }
-        }
-
-        if (backupCandidates.length < 2) {
-          backupsValid = false;
-          break;
-        }
-        backup1 = weightedDraw(backupCandidates, exam, rng, activeFocusParam);
-        const remainingCandidates = backupCandidates.filter(
-          (c) => c.id !== backup1.id && c.archetype !== primary.archetype
-        );
-        if (remainingCandidates.length === 0) {
-          backupsValid = false;
-          break;
-        }
-        backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
+        const anyDeepSlot = slots.find((s) => DEEP_SUBTYPES.has(s.primary.id));
+        if (anyDeepSlot) anyDeepSlot.deep = true;
       }
 
-      slots.push({
-        slotIndex: i,
-        primary,
-        backups: [backup1, backup2],
-        operation: primary.operation || SUBTYPE_OPERATIONS[primary.id] || 'infer'
-      });
-    }
+      const signature = slots.map((s) => s.primary.archetype).join(' | ');
 
-    if (!backupsValid || slots.length !== targetCount) continue;
+      chosenPlan = {
+        exam,
+        difficulty,
+        ...(activeFocusParam ? { focusMode: activeFocusParam } : {}),
+        slots,
+        signature
+      };
 
-    // 3. Flag exactly 1 slot multiParagraph (preferring deep) and flag deep slot
-    const deepEligible = slots.filter(
-      (s) => MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES.has(s.primary.id) && DEEP_SUBTYPES.has(s.primary.id)
-    );
-    const allEligible = slots.filter((s) => MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES.has(s.primary.id));
-    const chosenMultiSlot = deepEligible.length > 0
-      ? deepEligible[Math.floor(rng() * deepEligible.length)]
-      : allEligible[Math.floor(rng() * allEligible.length)] || slots[0];
-
-    chosenMultiSlot.multiParagraph = true;
-
-    // Flag deep slot: if multiParagraph slot is deep, flag it; otherwise flag the deep slot
-    if (DEEP_SUBTYPES.has(chosenMultiSlot.primary.id)) {
-      chosenMultiSlot.deep = true;
-    } else {
-      const anyDeepSlot = slots.find((s) => DEEP_SUBTYPES.has(s.primary.id));
-      if (anyDeepSlot) anyDeepSlot.deep = true;
-    }
-
-    const signature = slots.map((s) => s.primary.archetype).join(' | ');
-
-    chosenPlan = {
-      exam,
-      difficulty,
-      ...(activeFocusParam ? { focusMode: activeFocusParam } : {}),
-      slots,
-      signature
-    };
-
-    // Verify all new constraints hold on candidate plan
-    const check = verifyPlanConstraints(chosenPlan);
-    if (!check.valid) {
-      chosenPlan = null;
-      continue;
-    }
-
-    // If signature doesn't match last 3 plans, we can accept it immediately!
-    if (!lastPlans.includes(signature)) {
-      break;
-    }
-  }
-
-  // If no valid plan was found after attempts, force a guaranteed valid plan
-  if (!chosenPlan) {
-    chosenPlan = forceValidPlan(exam, difficulty, rng, focusMode);
-  }
-
-  // Update lastPlans in localStorage (up to 3)
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const updated = [...lastPlans, chosenPlan.signature].slice(-3);
-      localStorage.setItem(STORAGE_KEY_LAST_PLANS, JSON.stringify(updated));
-    } catch {
-      // Ignore localStorage errors
-    }
-  }
-
-  return chosenPlan;
-}
-
-/**
- * Shuffles options for each question with uniform random permutation,
- * updates correctLetter, ensures no letter is the key in > 2 questions (up to 20 tries),
- * shuffles question order with Fisher-Yates, and renumbers ids q1..qN.
- * NEVER applied to authored tests from src/data.
- */
-export function shuffleQuestionsAndOptions(
-  questions: RCQuestion[],
-  isGmat: boolean,
-  rng: () => number = cryptoRng
-): RCQuestion[] {
-  const letters: ('A' | 'B' | 'C' | 'D' | 'E')[] = isGmat
-    ? ['A', 'B', 'C', 'D', 'E']
-    : ['A', 'B', 'C', 'D'];
-
-  let bestShuffled: RCQuestion[] = [];
-
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const candidateQuestions: RCQuestion[] = questions.map((q) => {
-      const oldCorrectOpt = q.options.find((o) => o.letter === q.correctLetter);
-
-      // Uniform random permutation of options
-      const permuted = [...q.options];
-      for (let i = permuted.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        [permuted[i], permuted[j]] = [permuted[j], permuted[i]];
+      // Verify all new constraints hold on candidate plan
+      const check = verifyPlanConstraints(chosenPlan);
+      if (!check.valid) {
+        chosenPlan = null;
+        continue;
       }
 
-      let newCorrectLetter: 'A' | 'B' | 'C' | 'D' | 'E' = 'A';
-      const newOptions: RCOption[] = permuted.map((opt, idx) => {
-        const newLetter = letters[idx];
-        if (oldCorrectOpt && opt === oldCorrectOpt) {
-          newCorrectLetter = newLetter;
+      // If signature doesn't match last 3 plans, we can accept it immediately!
+      if (!lastPlans.includes(signature)) {
+        break;
+      }
+    }
+
+    // If no valid plan was found after attempts, force a guaranteed valid plan
+    if (!chosenPlan) {
+      chosenPlan = forceValidPlan(exam, difficulty, rng, focusMode);
+    }
+
+    // Update lastPlans in localStorage (up to 3)
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const updated = [...lastPlans, chosenPlan.signature].slice(-3);
+        localStorage.setItem(STORAGE_KEY_LAST_PLANS, JSON.stringify(updated));
+      } catch {
+        // Ignore localStorage errors
+      }
+    }
+
+    return chosenPlan;
+  }
+
+  /**
+   * Shuffles options for each question with uniform random permutation,
+   * updates correctLetter, ensures no letter is the key in > 2 questions (up to 20 tries),
+   * shuffles question order with Fisher-Yates, and renumbers ids q1..qN.
+   * NEVER applied to authored tests from src/data.
+   */
+  export function shuffleQuestionsAndOptions(
+    questions: RCQuestion[],
+    isGmat: boolean,
+    rng: () => number = cryptoRng
+  ): RCQuestion[] {
+    const letters: ('A' | 'B' | 'C' | 'D' | 'E')[] = isGmat
+      ? ['A', 'B', 'C', 'D', 'E']
+      : ['A', 'B', 'C', 'D'];
+
+    let bestShuffled: RCQuestion[] = [];
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const candidateQuestions: RCQuestion[] = questions.map((q) => {
+        const oldCorrectOpt = q.options.find((o) => o.letter === q.correctLetter);
+
+        // Uniform random permutation of options
+        const permuted = [...q.options];
+        for (let i = permuted.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          [permuted[i], permuted[j]] = [permuted[j], permuted[i]];
         }
+
+        let newCorrectLetter: 'A' | 'B' | 'C' | 'D' | 'E' = 'A';
+        const newOptions: RCOption[] = permuted.map((opt, idx) => {
+          const newLetter = letters[idx];
+          if (oldCorrectOpt && opt === oldCorrectOpt) {
+            newCorrectLetter = newLetter;
+          }
+          return {
+            ...opt,
+            letter: newLetter
+          };
+        });
+
         return {
-          ...opt,
-          letter: newLetter
+          ...q,
+          correctLetter: newCorrectLetter,
+          options: newOptions
         };
       });
 
-      return {
-        ...q,
-        correctLetter: newCorrectLetter,
-        options: newOptions
-      };
-    });
+      const keyCounts: Record<string, number> = {};
+      for (const q of candidateQuestions) {
+        keyCounts[q.correctLetter] = (keyCounts[q.correctLetter] || 0) + 1;
+      }
 
-    const keyCounts: Record<string, number> = {};
-    for (const q of candidateQuestions) {
-      keyCounts[q.correctLetter] = (keyCounts[q.correctLetter] || 0) + 1;
+      const hasExcessKey = Object.values(keyCounts).some((count) => count > 2);
+      bestShuffled = candidateQuestions;
+      if (!hasExcessKey) {
+        break;
+      }
     }
 
-    const hasExcessKey = Object.values(keyCounts).some((count) => count > 2);
-    bestShuffled = candidateQuestions;
-    if (!hasExcessKey) {
-      break;
+    // Shuffle questions order using Fisher-Yates
+    const reorderedQuestions = [...bestShuffled];
+    for (let i = reorderedQuestions.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [reorderedQuestions[i], reorderedQuestions[j]] = [reorderedQuestions[j], reorderedQuestions[i]];
     }
-  }
 
-  // Shuffle questions order using Fisher-Yates
-  const reorderedQuestions = [...bestShuffled];
-  for (let i = reorderedQuestions.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [reorderedQuestions[i], reorderedQuestions[j]] = [reorderedQuestions[j], reorderedQuestions[i]];
+    // Renumber question ids q1..qN
+    return reorderedQuestions.map((q, idx) => ({
+      ...q,
+      id: `q${idx + 1}`
+    }));
   }
-
-  // Renumber question ids q1..qN
-  return reorderedQuestions.map((q, idx) => ({
-    ...q,
-    id: `q${idx + 1}`
-  }));
-}
