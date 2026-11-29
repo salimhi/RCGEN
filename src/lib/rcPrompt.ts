@@ -1,13 +1,37 @@
 import type { QuestionPlan, QuestionSlot, SubtypeCatalogItem } from './questionPlan.ts';
-import { planQuestions, QUESTION_CATALOG } from './questionPlan.ts';
+import {
+  planQuestions,
+  QUESTION_CATALOG,
+  isSubtypeAllowedForMode,
+  getSubtypeFocusFamily,
+  SUBTYPE_OPERATIONS,
+  weightedDraw,
+  cryptoRng
+} from './questionPlan.ts';
 
 export const SYSTEM_INSTRUCTION = `You are a senior CAT VARC (IIM entrance) and GMAT Focus verbal question writer with ten years of experience writing reading comprehension sets. Your questions must be answerable solely by careful reading of the passage, with no outside knowledge. Every question must have exactly one defensible answer and realistic, tempting traps modeled on real CAT RC exams. Return only JSON that matches the schema.`;
+
+const RIGOR_PRIORITY_LINE = 'The assigned slot types always take priority. Rigor controls only how demanding each question is.';
+
+export function buildRigorPromptBlock(difficulty: 'Standard' | 'Challenging' | 'Brutal'): string {
+  switch (difficulty) {
+    case 'Standard':
+      return `RIGOR LEVEL: Standard — ${RIGOR_PRIORITY_LINE} Stay close to the passage text. Evidence sits in one or two nearby sentences. Wrong options must be plausible, but at least one may be clearly weaker. Prefer a straightforward reading of each assigned question type. Never require specialised knowledge.`;
+    case 'Brutal':
+      return `RIGOR LEVEL: Brutal — ${RIGOR_PRIORITY_LINE} Top-percentile CAT level. Every wrong option must be tempting: half-true statements, changes of quantifier or modality (some, most, all; may, will), reversals of causality, true-but-not-asked claims, and locally supported details that contradict the passage as a whole. The correct option should usually need synthesis across paragraphs or the author's unstated assumption, and rarely restates a single sentence. Avoid giveaway words in wrong options. Keep all options similar in length, tone and specificity.`;
+    case 'Challenging':
+    default:
+      return `RIGOR LEVEL: Challenging — ${RIGOR_PRIORITY_LINE} A mix of direct and inferential reasoning. At least two wrong options per question must be genuinely tempting to a careful reader. At least one question must need more than one paragraph.`;
+  }
+}
 
 export interface BuildPromptParams {
   examType: 'CAT' | 'GMAT';
   difficulty: 'Standard' | 'Challenging' | 'Brutal';
   passage: string;
   plan?: QuestionPlan;
+  rng?: () => number;
+  focusMode?: string;
 }
 
 export function formatSlotsForPrompt(slots: QuestionSlot[]): string {
@@ -35,34 +59,76 @@ export function formatSlotsForPrompt(slots: QuestionSlot[]): string {
     .join('\n\n');
 }
 
-function pickExtraCandidateSubtypes(
+export function pickExtraCandidateSubtypes(
   effectivePlan: QuestionPlan,
-  extraCount: number
+  extraCount: number,
+  rng: () => number = cryptoRng,
+  difficulty: string = effectivePlan.difficulty,
+  focusMode: string = effectivePlan.focusMode || 'Balanced Exam Mix'
 ): SubtypeCatalogItem[] {
+  const exam = effectivePlan.exam;
+  const activeFocus = exam === 'CAT' ? focusMode : 'Balanced Exam Mix';
+  const targetFam =
+    activeFocus === 'Inference & Implicit Logic'
+      ? 'INFERENCE'
+      : activeFocus === 'Main Idea & Structure'
+        ? 'STRUCTURE'
+        : null;
   const usedIds = new Set(effectivePlan.slots.map((s) => s.primary.id));
   const preferredPool = QUESTION_CATALOG.filter(
     (c) =>
+      isSubtypeAllowedForMode(c, exam, difficulty, activeFocus) &&
       !usedIds.has(c.id) &&
-      c.operation !== 'locate' &&
+      (c.operation || SUBTYPE_OPERATIONS[c.id]) !== 'locate' &&
       !c.flags.negative &&
       !c.flags.vocab &&
       !c.flags.global
   );
+  const focusPreferredPool = targetFam
+    ? preferredPool.filter((c) => getSubtypeFocusFamily(c.id) === targetFam)
+    : [];
   const secondaryPool = QUESTION_CATALOG.filter(
-    (c) => !usedIds.has(c.id) && !c.flags.negative && !c.flags.vocab
+    (c) =>
+      isSubtypeAllowedForMode(c, exam, difficulty, activeFocus) &&
+      !usedIds.has(c.id) &&
+      !c.flags.negative &&
+      !c.flags.vocab
   );
 
   const chosen: SubtypeCatalogItem[] = [];
-  for (const item of [...preferredPool, ...secondaryPool]) {
-    if (chosen.length >= extraCount) break;
-    if (!chosen.some((c) => c.id === item.id)) {
-      chosen.push(item);
-    }
+  let remainingFocus = [...focusPreferredPool];
+  let remainingPref = [...preferredPool];
+  let remainingSec = [...secondaryPool];
+
+  const drawFocusArg = activeFocus !== 'Balanced Exam Mix' ? activeFocus : undefined;
+
+  while (
+    chosen.length < extraCount &&
+    (remainingFocus.length > 0 || remainingPref.length > 0 || remainingSec.length > 0)
+  ) {
+    const activePool =
+      remainingFocus.length > 0
+        ? remainingFocus
+        : remainingPref.length > 0
+          ? remainingPref
+          : remainingSec;
+    const picked = weightedDraw(activePool, exam, rng, drawFocusArg);
+    chosen.push(picked);
+    remainingFocus = remainingFocus.filter((c) => c.id !== picked.id);
+    remainingPref = remainingPref.filter((c) => c.id !== picked.id);
+    remainingSec = remainingSec.filter((c) => c.id !== picked.id);
   }
   return chosen;
 }
 
-export function buildUserPrompt({ examType, difficulty, passage, plan }: BuildPromptParams): string {
+export function buildUserPrompt({
+  examType,
+  difficulty,
+  passage,
+  plan,
+  rng = cryptoRng,
+  focusMode = 'Balanced Exam Mix'
+}: BuildPromptParams): string {
   const isGmat = examType === 'GMAT';
   const candidateCount = isGmat ? 7 : 6;
   const finalCount = isGmat ? 5 : 4;
@@ -71,9 +137,15 @@ export function buildUserPrompt({ examType, difficulty, passage, plan }: BuildPr
     ? 'four options that the passage supports and one that it does not'
     : 'three options that the passage supports and one that it does not';
 
-  const effectivePlan = plan || planQuestions(examType, difficulty);
+  const effectivePlan = plan || planQuestions(examType, difficulty, rng, focusMode);
   const slotsFormatted = formatSlotsForPrompt(effectivePlan.slots);
-  const extraSubtypes = pickExtraCandidateSubtypes(effectivePlan, candidateCount - finalCount);
+  const extraSubtypes = pickExtraCandidateSubtypes(
+    effectivePlan,
+    candidateCount - finalCount,
+    rng,
+    difficulty,
+    effectivePlan.focusMode || focusMode
+  );
   const extraSlotsFormatted = extraSubtypes
     .map(
       (sub, i) => `Candidate Slot ${effectivePlan.slots.length + i + 1} [SPARE CANDIDATE]:
@@ -83,7 +155,7 @@ export function buildUserPrompt({ examType, difficulty, passage, plan }: BuildPr
     .join('\n\n');
 
   return `EXAM: ${examType}
-DIFFICULTY: ${difficulty}
+${buildRigorPromptBlock(difficulty)}
 CANDIDATE QUESTIONS TO GENERATE: ${candidateCount} (q1 to q${candidateCount}; we will select the best ${finalCount} after verification)
 OPTIONS PER QUESTION: ${optionsPerQ}
 
@@ -120,6 +192,7 @@ Rules for questions:
 - Vocabulary questions must quote a word or phrase that appears verbatim in the passage and test its contextual meaning.
 - When referring to a paragraph, quote its first six words verbatim. NEVER use paragraph numbers or the symbol ¶.
 - Any phrase inside quotation marks in the stem MUST appear verbatim in the passage.
+- For logical-relation or challenge-to-cited-view stems, either quote short verbatim passage terms or refer conceptually without enclosing paraphrases in quotation marks.
 
 STEP 3: WRITE THE OPTIONS & CAT TRAPS
 - Options must be grammatically parallel, complete clauses of similar length (~12 to 28 words each). The correct option MUST be a true paraphrase (not a copied passage sentence) and must NOT systematically be the longest option.
@@ -133,7 +206,7 @@ STEP 3: WRITE THE OPTIONS & CAT TRAPS
 
 EXPLANATIONS AND EXACT PASSAGE EVIDENCE
 - 'evidence' (REQUIRED on EVERY question): Copy ONE contiguous phrase or sentence EXACTLY VERBATIM from the passage (at most 30 words, non-empty) that supports the correct answer. Never paraphrase or alter words inside 'evidence'.
-- 'explanation' (REQUIRED on EVERY option): 1 to 2 sentences explaining why the option is right (for the key) or which specific trap/flaw makes it wrong (for distractors, paired with 'flawTag').
+- 'explanation' (REQUIRED and NON-EMPTY on EVERY option, including the correct option): 1 to 2 sentences explaining why the correct option answers the stem (NEVER leave it empty "") or which specific trap/flaw makes each distractor wrong (paired with 'flawTag'). Only 'tempting' is "" for the correct option.
 
 Return JSON only.`;
 }
@@ -169,7 +242,7 @@ export function buildTargetedRegenPrompt({
     .join('\n\n');
 
   return `EXAM: ${examType}
-DIFFICULTY: ${difficulty}
+${buildRigorPromptBlock(difficulty)}
 TASK: Generate ${missingCount} NEW replacement RC question(s) for missing slots.
 OPTIONS PER QUESTION: ${optionsPerQ}
 
@@ -190,7 +263,7 @@ REQUIREMENTS:
 4. No cross-option references (no option letters, 'all of the above', 'both', etc.).
 5. Provide 'evidence': an EXACT verbatim passage quote (max 30 words, non-empty) supporting the answer.
 6. Provide 'tempting' on every option: non-empty (at most 15 words) for every wrong option, "" for the correct option.
-7. Include 'flawTag' and clear 'explanation' for every option, and valid 'subtypeId'.
+7. Include non-empty 'text' and non-empty 'explanation' for EVERY option (including the correct option — never leave 'explanation' empty), 'flawTag' for distractors, and valid 'subtypeId'.
 
 Return JSON matching the schema with key "questions".`;
 }
@@ -272,8 +345,11 @@ export const GENERATION_JSON_SCHEMA = {
               type: 'OBJECT',
               properties: {
                 letter: { type: 'STRING', enum: ['A', 'B', 'C', 'D', 'E'] },
-                text: { type: 'STRING' },
-                explanation: { type: 'STRING' },
+                text: { type: 'STRING', description: 'Non-empty option wording required on EVERY option' },
+                explanation: {
+                  type: 'STRING',
+                  description: 'REQUIRED non-empty 1 to 2 sentence explanation on EVERY option including the correct option (never empty "").'
+                },
                 flawTag: { type: 'STRING', description: 'extreme, opposite, scope, distortion, comparison, causal, irrelevant' },
                 tempting: {
                   type: 'STRING',

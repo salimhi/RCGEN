@@ -26,6 +26,10 @@ import {
   MIN_DEEP_SLOTS,
   DEEP_SUBTYPES,
   SUBTYPE_OPERATIONS,
+  getSubtypeWeight,
+  cryptoRng,
+  isSubtypeAllowedForMode,
+  getSubtypeFocusFamily,
   type QuestionPlan,
   type SubtypeCatalogItem,
   type CognitiveOperation
@@ -52,6 +56,7 @@ import {
 } from '../config.ts';
 import {
   SYSTEM_INSTRUCTION,
+  buildRigorPromptBlock,
   buildUserPrompt,
   buildTargetedRegenPrompt,
   GENERATION_JSON_SCHEMA
@@ -205,7 +210,7 @@ export function formatIssueDescription(code: string, rawDetail?: string): string
     case 'duplicate_option':
       return 'Two options had identical wording (duplicate_option)';
     case 'empty_option':
-      return 'An option was missing wording or explanation (empty_option)';
+      return 'An option was incomplete (empty_option)';
     case 'length_bias':
       return 'Correct option was noticeably longer than distractors (length_bias)';
     case 'direct_paraphrase':
@@ -679,6 +684,7 @@ export interface QuestionRepairItem {
   question: RCQuestion;
   evidence?: string;
   reason: string;
+  postSubmitDetail?: string;
   issueCode: string;
   category?: 'constraint' | 'crossOption' | 'lengthBias' | 'exactText' | 'reviewer';
   softIssues?: DiagnosticsIssue[];
@@ -718,7 +724,6 @@ export function performPhase3Checks(
     'Vocabulary in Context'
   ];
 
-  const seenSubtypes = new Set<string>();
   let negativeStemCount = 0;
   let longestCorrectCount = 0;
   const isNew = isNewAiGeneration || Boolean(plan);
@@ -757,8 +762,8 @@ export function performPhase3Checks(
       continue;
     }
 
-    // Stem must not refer to paragraph numbers or ¶
-    if (/¶|Paragraph\s+\d+|para\s+\d+/i.test(stem)) {
+    // Stem must not refer to paragraph numbers, ordinals (first..tenth), or ¶
+    if (/¶|\b(?:paragraph|para)\s+\d+\b|\b(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|[4-9]th|10th)\s+paragraph\b/i.test(stem)) {
       const mockQ: RCQuestion = {
         id: qId,
         type: 'Paragraph Function',
@@ -770,11 +775,12 @@ export function performPhase3Checks(
       needsRepair.push({
         question: mockQ,
         evidence: rawEvidence,
-        reason: 'Stem contains prohibited paragraph number or symbol (¶ or Paragraph <n>).',
+        reason:
+          'Stem contains prohibited paragraph number, ordinal (e.g. "second/fourth paragraph"), or ¶. Quote the first words of the paragraph verbatim instead (e.g. "the paragraph that begins \'...\'").',
         issueCode: 'stem_unclear',
         category: 'constraint'
       });
-      diagnostics.push(`${label}: Prohibited paragraph number/symbol in stem`);
+      diagnostics.push(`${label}: Prohibited paragraph number, ordinal, or symbol in stem`);
       continue;
     }
 
@@ -787,7 +793,9 @@ export function performPhase3Checks(
 
     const options: RCOption[] = [];
     const seenOptTexts = new Set<string>();
-    let optionHardFail: { code: string; reason: string; category: 'constraint' | 'crossOption' } | null = null;
+    const rawCorrectLetter = String(q.correctLetter || '').toUpperCase().trim();
+    const emptyOptDetails: string[] = [];
+    let optionHardFail: { code: string; reason: string; postSubmitDetail?: string; category: 'constraint' | 'crossOption' } | null = null;
 
     const CROSS_OPTION_REGEX = /\b(?:option|choice)\s+[A-E]\b|\([A-E]\)|\b[A-E]\s+and\s+[A-E]\b|\bboth\b|\ball\s+of\s+the\s+above\b|\bnone\s+of\s+the\s+above\b/i;
 
@@ -799,10 +807,19 @@ export function performPhase3Checks(
       const flawTag = opt?.flawTag ? String(opt.flawTag).toLowerCase().trim() : undefined;
 
       if (!text || !explanation) {
-        diagnostics.push(`${label}: Option ${letter} has missing text or explanation`);
+        const missingFields: string[] = [];
+        if (!text) missingFields.push('wording');
+        if (!explanation) missingFields.push('explanation');
+        const isCorrectOpt = letter === rawCorrectLetter;
+        const roleTag = isCorrectOpt ? 'correct option' : 'wrong option';
+        const detail = `Option ${letter} missing ${missingFields.join(' and ')} (${roleTag})`;
+        emptyOptDetails.push(detail);
+        diagnostics.push(`${label}: ${detail}`);
+        const combinedDetail = emptyOptDetails.join('; ');
         optionHardFail = {
           code: 'empty_option',
-          reason: `Option ${letter} has missing wording or explanation. Provide complete text and explanation for every option.`,
+          reason: `${combinedDetail}. Provide complete text and explanation for every option (only tempting is "" for the correct option).`,
+          postSubmitDetail: `${combinedDetail} (empty_option)`,
           category: 'constraint'
         };
         options.push({
@@ -858,6 +875,7 @@ export function performPhase3Checks(
         },
         evidence: rawEvidence,
         reason: optionHardFail.reason,
+        ...(optionHardFail.postSubmitDetail ? { postSubmitDetail: optionHardFail.postSubmitDetail } : {}),
         issueCode: optionHardFail.code,
         category: optionHardFail.category
       });
@@ -1056,26 +1074,12 @@ export function performPhase3Checks(
       }
     }
 
-    // Soft check: duplicate subtypes tracked for selection diversity
-    if (subtype) {
-      const normSub = subtype.toLowerCase();
-      if (seenSubtypes.has(normSub)) {
-        if (!flags.includes('duplicate_subtype')) flags.push('duplicate_subtype');
-        qSoftIssues.push({
-          code: 'duplicate_subtype',
-          plainText: formatIssueDescription('duplicate_subtype'),
-          severity: 'soft',
-          action: 'kept_with_flag',
-          stage: 'structural_checks'
-        });
-      }
-      seenSubtypes.add(normSub);
-    }
+    // Soft check: duplicate_subtype is evaluated strictly on the final selected set in Stage 7
 
     // Soft check: negative stem count tracked
-    const isNegativeStem = /\b(?:except|cannot\s+be\s+inferred|least\s+likely|not\s+true|not\s+supported|incorrect)\b/i.test(
-      stem
-    );
+    const isNegativeStem =
+      /\b(?:except|cannot\s+be\s+inferred|least\s+likely|not\s+true|not\s+supported|incorrect)\b/i.test(stem) ||
+      Boolean(catalogItem?.flags.negative);
     const maxNegAllowed = isGmat ? 2 : 1;
     if (isNegativeStem) {
       negativeStemCount++;
@@ -1319,7 +1323,8 @@ export async function repairQuestionsWithGemini(
   outFlags?: string[],
   analysis?: any,
   outUsage?: { promptTokens?: number; candidatesTokens?: number; totalTokens?: number },
-  deadlineAt?: number
+  deadlineAt?: number,
+  difficulty: DifficultyLevel = 'Challenging'
 ): Promise<{
   validQuestions: RCQuestion[];
   validEvidences: Map<string, string>;
@@ -1350,6 +1355,7 @@ Failure Feedback: ${item.reason}`;
     .join('\n\n');
 
   const repairPrompt = `EXAM: ${examType}
+${buildRigorPromptBlock(difficulty)}
 OPTIONS PER QUESTION: ${numOpts}, lettered from A
 
 PASSAGE:
@@ -1361,7 +1367,7 @@ ${failureDescriptions}
 INSTRUCTIONS:
 1. Rewrite each failed question completely to fix the reported defect, keeping the exact same 'id' (${failedItems.map((i) => i.question.id).join(', ')}).
 2. Maintain the assigned subtypeId if valid.
-3. Ensure the stem does not use paragraph numbers or ¶, and any quoted phrase in the stem exists verbatim in the passage.
+3. Ensure the stem does not use paragraph numbers, ordinals (e.g. 'second/fourth paragraph'), or ¶; quote the first words of the paragraph verbatim instead (any quoted phrase in the stem must exist verbatim in the passage).
 4. Provide parallel, clear options of similar length with STRICTLY ONE defensible correct answer.
 5. Provide 'evidence': an EXACT contiguous verbatim quote from the passage (max ${MAX_EVIDENCE_WORDS} words, non-empty) supporting the correct answer.
 6. Provide 'tempting' on EVERY option: non-empty (max 15 words) explaining why a careful reader might pick each wrong option, and "" (empty string) for the correct option.
@@ -1446,7 +1452,8 @@ Return JSON matching the schema with key "questions".`;
 function selectBestCandidates(
   candidates: InternalCandidate[],
   targetCount: number,
-  plan?: QuestionPlan
+  plan?: QuestionPlan,
+  difficulty: DifficultyLevel = 'Challenging'
 ): { selected: InternalCandidate[]; unused: InternalCandidate[] } {
   const statusRank = (s: QuestionAssemblyStatus): number => {
     switch (s) {
@@ -1509,8 +1516,12 @@ function selectBestCandidates(
           !selected.some((s) => (s.question.paragraphsNeeded?.length || 0) >= 2)
           ? -5
           : 0;
+      const weakDistractorPenalty =
+        difficulty === 'Brutal' && cand.issues.some((iss) => iss.code === 'weak_distractors')
+          ? 12
+          : 0;
 
-      const score = tierScore + cand.softPenalty + dupSubPenalty + dupOpPenalty + locatePenalty + deepBonus + multiBonus;
+      const score = tierScore + cand.softPenalty + dupSubPenalty + dupOpPenalty + locatePenalty + deepBonus + multiBonus + weakDistractorPenalty;
       if (score < bestScore) {
         bestScore = score;
         bestIdx = i;
@@ -1575,6 +1586,7 @@ export async function generateRcQuestions(
     paragraphs,
     examType,
     difficulty = 'Challenging',
+    focusMode = 'Balanced Exam Mix',
     engine,
     geminiKey,
     groqKey,
@@ -1594,6 +1606,20 @@ export async function generateRcQuestions(
   const budgetMs = Math.max(1, pipelineBudgetMs ?? TOTAL_PIPELINE_TIMEOUT_MS);
   const deadlineAt = pipelineStart + budgetMs;
   const getRemainingMs = () => deadlineAt - Date.now();
+  const focusNotAppliedReason =
+    examType === 'GMAT' && focusMode !== 'Balanced Exam Mix'
+      ? ' (focus not applied to GMAT; focus quotas apply to CAT sets only)'
+      : '';
+
+  const buildRigorFocusNote = (mode: 'ai_reviewed' | 'ai_unreviewed' | 'hybrid' | 'rule_based'): string => {
+    if (mode === 'rule_based') {
+      return `Rigor: ${difficulty} · Focus: ${focusMode} · Note: rigor and focus do not apply to rule-based questions.`;
+    }
+    if (mode === 'hybrid') {
+      return `Rigor: ${difficulty} · Focus: ${focusMode}${focusNotAppliedReason} · applied to AI questions only (rigor and focus do not apply to rule-based fallback questions).`;
+    }
+    return `Rigor: ${difficulty} · Focus: ${focusMode}${focusNotAppliedReason} · applied to AI questions only.`;
+  };
 
   if (signal?.aborted) {
     throw new Error('User aborted generation');
@@ -1603,10 +1629,11 @@ export async function generateRcQuestions(
     const algoQuestions = buildExamQuestions(options as BuildQuestionsOptions).slice(0, targetCount);
     const totalMs = Math.max(1, Date.now() - pipelineStart);
     const algoReason = !geminiKey?.trim() && engine === 'gemini' ? 'No Gemini API key configured.' : undefined;
+    const rigorFocusNote = buildRigorFocusNote('rule_based');
     const summary =
       engine === 'algorithm'
-        ? `Rule-based engine generated ${algoQuestions.length} questions directly.`
-        : `No Gemini API key was provided, so ${algoQuestions.length} rule-based questions were used.`;
+        ? `Rule-based engine generated ${algoQuestions.length} questions directly. ${rigorFocusNote}`
+        : `No Gemini API key was provided, so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`;
 
     const questionDetails: DiagnosticsQuestionEntry[] = algoQuestions.map((q, idx) => ({
       id: q.id,
@@ -1639,6 +1666,9 @@ export async function generateRcQuestions(
         ruleBasedCount: algoQuestions.length,
         droppedCount: 0,
         assemblyMode: 'rule_based',
+        rigorLevel: difficulty,
+        focusMode,
+        rigorFocusNote,
         totalDurationMs: totalMs,
         summary,
         rejectionReasons: [],
@@ -1738,6 +1768,8 @@ export async function generateRcQuestions(
     reviewerPassageWordCount: 0,
     sourcePassageWordCount,
     questionsReviewed: 0,
+    initialQuestionsReviewed: 0,
+    reReviewQuestionsReviewed: 0,
     optionsShortened: false
   };
 
@@ -1824,6 +1856,11 @@ export async function generateRcQuestions(
         }
         reviewerProof.reviewerUsed = 'groq';
         reviewerProof.questionsReviewed += groqRes.length;
+        if (stageStep === 'repair_round_1' || stageStep === 'repair_round_2' || stageStep === 'regeneration') {
+          reviewerProof.reReviewQuestionsReviewed = (reviewerProof.reReviewQuestionsReviewed ?? 0) + groqRes.length;
+        } else {
+          reviewerProof.initialQuestionsReviewed = (reviewerProof.initialQuestionsReviewed ?? 0) + groqRes.length;
+        }
 
         const gUsage = (groqRes as any).usage;
         if (gUsage) {
@@ -1952,6 +1989,11 @@ export async function generateRcQuestions(
         reviewerProof.reviewerPassageWordCount = stats ? stats.reviewerPassageWordCount : checkedCheck.reviewerPassageWordCount;
         reviewerProof.reviewerUsed = 'gemini';
         reviewerProof.questionsReviewed += gemRes.length;
+        if (stageStep === 'repair_round_1' || stageStep === 'repair_round_2' || stageStep === 'regeneration') {
+          reviewerProof.reReviewQuestionsReviewed = (reviewerProof.reReviewQuestionsReviewed ?? 0) + gemRes.length;
+        } else {
+          reviewerProof.initialQuestionsReviewed = (reviewerProof.initialQuestionsReviewed ?? 0) + gemRes.length;
+        }
 
         const mUsage = (gemRes as any).usage;
         callUsages.push({
@@ -2026,10 +2068,11 @@ export async function generateRcQuestions(
 
   // Stage 2: Gemini Generation (Over-generation: 6 CAT / 7 GMAT)
   onStage?.('writing');
-  const plan = planQuestions(examType, difficulty);
+  const plan = planQuestions(examType, difficulty, cryptoRng, focusMode);
   const userPrompt = buildUserPrompt({
     examType,
     difficulty,
+    focusMode,
     passage: passageText,
     plan
   });
@@ -2194,15 +2237,19 @@ export async function generateRcQuestions(
     diagnostics.repairedCount = 0;
     diagnostics.unreviewedCount = 0;
     diagnostics.droppedCount = 0;
+    const rigorFocusNote = buildRigorFocusNote('rule_based');
     diagnostics.assemblyMode = 'rule_based';
+    diagnostics.rigorLevel = difficulty;
+    diagnostics.focusMode = focusMode;
+    diagnostics.rigorFocusNote = rigorFocusNote;
     diagnostics.totalDurationMs = totalMs;
     diagnostics.timeline = timeline;
     diagnostics.callUsages = callUsages;
     diagnostics.whereItWentWrong = whereItWentWrong;
     diagnostics.reviewerProof = reviewerProof;
     diagnostics.summary = timeBudgetReached
-      ? `Time budget reached before AI questions were ready, so ${algoQuestions.length} rule-based questions were used.`
-      : `Gemini could not be reached (${geminiGenFailedMsg || 'request error'}), so ${algoQuestions.length} rule-based questions were used.`;
+      ? `Time budget reached before AI questions were ready, so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`
+      : `Gemini could not be reached (${geminiGenFailedMsg || 'request error'}), so ${algoQuestions.length} rule-based questions were used. ${rigorFocusNote}`;
     diagnostics.questionDetails = algoQuestions.map((q, idx) => ({
       id: q.id,
       finalNumber: idx + 1,
@@ -2275,6 +2322,12 @@ export async function generateRcQuestions(
   const p3Result = performPhase3Checks(rawQuestions, analysis, paragraphs, examType, plan, true, false);
   diagnostics.perQuestionEvidence = p3Result.perQuestionEvidence;
   diagnostics.rejectionReasons = [...p3Result.diagnostics];
+  const initialStructFailed = Math.max(
+    p3Result.needsRepair.length,
+    rawQuestions.length - p3Result.validQuestions.length
+  );
+  diagnostics.structuralFailureCount = initialStructFailed;
+  diagnostics.structuralFailureStages = { initial: initialStructFailed };
   if (p3Result.flags && p3Result.flags.length > 0) {
     diagnostics.flags = [...(diagnostics.flags || []), ...p3Result.flags];
   }
@@ -2286,6 +2339,7 @@ export async function generateRcQuestions(
     const issue: DiagnosticsIssue = {
       code: item.issueCode,
       plainText: formatIssueDescription(item.issueCode),
+      ...(item.postSubmitDetail ? { postSubmitDetail: item.postSubmitDetail } : {}),
       severity: 'hard',
       action: 'sent_to_repair',
       stage: 'structural_checks'
@@ -2485,8 +2539,29 @@ export async function generateRcQuestions(
 
     onStage?.('writing');
     const rStart = Date.now();
-    const batch = [...repairQueue];
-    repairQueue = [];
+    const neededCount = Math.max(0, targetCount - effectiveAvailableCount());
+    const parseSlotOrder = (origId: string) => {
+      const m = String(origId || '').match(/^q(\d+)$/i);
+      return m ? parseInt(m[1], 10) : 999;
+    };
+    const isCoreSlotCand = (c: InternalCandidate) => {
+      const slotNum = parseSlotOrder(c.originalId);
+      return slotNum >= 1 && slotNum <= targetCount;
+    };
+    let batch: InternalCandidate[];
+    if (round === 1 && repairQueue.length > neededCount) {
+      const prioritized = [...repairQueue].sort((a, b) => {
+        const aCore = isCoreSlotCand(a) ? 0 : 1;
+        const bCore = isCoreSlotCand(b) ? 0 : 1;
+        if (aCore !== bCore) return aCore - bCore;
+        return parseSlotOrder(a.originalId) - parseSlotOrder(b.originalId);
+      });
+      batch = prioritized.slice(0, neededCount);
+      repairQueue = prioritized.slice(neededCount);
+    } else {
+      batch = [...repairQueue];
+      repairQueue = [];
+    }
 
     try {
       const repairUsage: { promptTokens?: number; candidatesTokens?: number; totalTokens?: number } = {};
@@ -2506,7 +2581,8 @@ export async function generateRcQuestions(
             diagnostics.flags,
             analysis,
             repairUsage,
-            deadlineAt
+            deadlineAt,
+            difficulty
           ),
         () => {
           apiCallCount++;
@@ -2515,6 +2591,14 @@ export async function generateRcQuestions(
         deadlineAt
       );
       const repairOut = execRepair.result;
+      const roundStructFailed = Math.max(
+        repairOut.stillFailed.length,
+        batch.length - repairOut.validQuestions.length
+      );
+      if (diagnostics.structuralFailureStages) {
+        if (round === 1) diagnostics.structuralFailureStages.repairRound1 = roundStructFailed;
+        else diagnostics.structuralFailureStages.repairRound2 = roundStructFailed;
+      }
       const repairRetries = execRepair.tempRetries;
       const repairRetryReason = execRepair.retryReason;
       const rDur = Date.now() - rStart;
@@ -2534,6 +2618,7 @@ export async function generateRcQuestions(
         const issue: DiagnosticsIssue = {
           code: sf.issueCode,
           plainText: formatIssueDescription(sf.issueCode),
+          ...(sf.postSubmitDetail ? { postSubmitDetail: sf.postSubmitDetail } : {}),
           severity: 'hard',
           action: round < MAX_REPAIR_ROUNDS ? 'sent_to_repair' : 'dropped',
           stage: stepKey
@@ -2748,10 +2833,13 @@ export async function generateRcQuestions(
 
   // Stage 6: ONE Targeted Regeneration Call (if still < targetCount and Gemini still alive)
   // Also archive any un-processed repairQueue items as dropped/replaced if repair rounds were skipped
-  if (repairQueue.length > 0 && effectiveAvailableCount() >= targetCount) {
+  if (repairQueue.length > 0 && (effectiveAvailableCount() >= targetCount || timeBudgetReached || geminiDiedMidPipeline)) {
     for (const rem of repairQueue) {
       rem.status = 'dropped';
-      rem.issues = rem.issues.map((iss) => ({ ...iss, action: 'replaced' }));
+      rem.issues = rem.issues.map((iss) => ({
+        ...iss,
+        action: effectiveAvailableCount() >= targetCount ? 'replaced' : 'dropped'
+      }));
       droppedPool.push(rem);
     }
     repairQueue = [];
@@ -2768,11 +2856,37 @@ export async function generateRcQuestions(
         .filter(Boolean) as string[]
     );
     const avoidStems = [...reviewedPool, ...unreviewedPool].map((c) => c.question.stem);
-    const candidateReplacements = QUESTION_CATALOG.filter(
-      (c) => !usedSubtypes.has(c.id) && !c.flags.vocab && c.operation !== 'locate'
+    const targetFocus =
+      examType === 'CAT' &&
+      (focusMode === 'Inference & Implicit Logic' || focusMode === 'Inference & Logic Heavy')
+        ? ('INFERENCE' as const)
+        : examType === 'CAT' &&
+            (focusMode === 'Main Idea & Structure' || focusMode === 'Argument Structure')
+          ? ('STRUCTURE' as const)
+          : null;
+    const allowedUnused = QUESTION_CATALOG.filter(
+      (c) => isSubtypeAllowedForMode(c, examType, difficulty, focusMode) && !usedSubtypes.has(c.id)
     );
-    const backupReplacements = QUESTION_CATALOG.filter((c) => !usedSubtypes.has(c.id));
-    const neededSubtypes = [...candidateReplacements, ...backupReplacements].slice(0, missingBeforeRegen);
+    const orderedAllowed = targetFocus
+      ? [
+          ...allowedUnused.filter(
+            (c) => getSubtypeFocusFamily(c.id) === targetFocus && !c.flags.vocab && c.operation !== 'locate'
+          ),
+          ...allowedUnused.filter(
+            (c) => getSubtypeFocusFamily(c.id) === targetFocus && (c.flags.vocab || c.operation === 'locate')
+          ),
+          ...allowedUnused.filter(
+            (c) => getSubtypeFocusFamily(c.id) !== targetFocus && !c.flags.vocab && c.operation !== 'locate'
+          ),
+          ...allowedUnused.filter(
+            (c) => getSubtypeFocusFamily(c.id) !== targetFocus && (c.flags.vocab || c.operation === 'locate')
+          )
+        ]
+      : [
+          ...allowedUnused.filter((c) => !c.flags.vocab && c.operation !== 'locate'),
+          ...allowedUnused.filter((c) => c.flags.vocab || c.operation === 'locate')
+        ];
+    const neededSubtypes = orderedAllowed.slice(0, missingBeforeRegen);
 
     const regenPrompt = buildTargetedRegenPrompt({
       examType,
@@ -2847,6 +2961,12 @@ export async function generateRcQuestions(
         true,
         false
       );
+      if (diagnostics.structuralFailureStages) {
+        diagnostics.structuralFailureStages.regeneration = Math.max(
+          p3Regen.needsRepair.length,
+          normalizedRegen.length - p3Regen.validQuestions.length
+        );
+      }
 
       for (const nf of p3Regen.needsRepair) {
         droppedPool.push({
@@ -2858,6 +2978,7 @@ export async function generateRcQuestions(
             {
               code: nf.issueCode,
               plainText: formatIssueDescription(nf.issueCode),
+              ...(nf.postSubmitDetail ? { postSubmitDetail: nf.postSubmitDetail } : {}),
               severity: 'hard',
               action: 'dropped',
               stage: 'regeneration'
@@ -3024,7 +3145,7 @@ export async function generateRcQuestions(
     selectableCandidates.push(...unreviewedPool);
   }
 
-  const { selected, unused } = selectBestCandidates(selectableCandidates, targetCount, plan);
+  const { selected, unused } = selectBestCandidates(selectableCandidates, targetCount, plan, difficulty);
 
   // Fill only missing slots with rule-based questions if still < targetCount
   const missingFinal = targetCount - selected.length;
@@ -3046,12 +3167,41 @@ export async function generateRcQuestions(
     }
   }
 
-  // Drop unused surplus over-generated candidates cleanly
+  // Drop unused surplus over-generated candidates cleanly and clear any stale duplicate_subtype flags
   const finalUnusedDropped: InternalCandidate[] = unused.map((u) => ({
     ...u,
-    status: 'dropped'
+    status: 'dropped',
+    issues: u.issues.filter((iss) => iss.code !== 'duplicate_subtype')
   }));
-  const allDropped = [...droppedPool, ...finalUnusedDropped];
+  const allDropped = [...droppedPool, ...finalUnusedDropped].map((dc) => ({
+    ...dc,
+    issues: dc.issues.filter((iss) => iss.code !== 'duplicate_subtype')
+  }));
+
+  // Evaluate duplicate_subtype strictly across the final selected questions
+  if (diagnostics.flags) {
+    diagnostics.flags = diagnostics.flags.filter((f) => f !== 'duplicate_subtype');
+  }
+  const seenSelectedSubtypes = new Set<string>();
+  for (const cand of selected) {
+    cand.issues = cand.issues.filter((iss) => iss.code !== 'duplicate_subtype');
+    const subKey = (cand.question.subtypeId || cand.question.subtype || '').toLowerCase().trim();
+    if (subKey && seenSelectedSubtypes.has(subKey)) {
+      if (!diagnostics.flags!.includes('duplicate_subtype')) {
+        diagnostics.flags!.push('duplicate_subtype');
+      }
+      cand.issues.push({
+        code: 'duplicate_subtype',
+        plainText: formatIssueDescription('duplicate_subtype'),
+        severity: 'soft',
+        action: 'kept_with_flag',
+        stage: 'final_selection'
+      });
+    }
+    if (subKey) {
+      seenSelectedSubtypes.add(subKey);
+    }
+  }
 
   // Prepare clean RCQuestions (strip internal metadata: paragraphsNeeded, tempting)
   const preShuffleQuestions: RCQuestion[] = selected.map((c) => {
@@ -3088,16 +3238,34 @@ export async function generateRcQuestions(
   diagnostics.qualityFlags = [...(diagnostics.flags || [])];
 
   fixLetterSpreadAndLongestOption(preShuffleQuestions, examType === 'GMAT');
+  const revTextByPreQuestion = new Map<RCQuestion, string>();
+  preShuffleQuestions.forEach((pq, idx) => {
+    const revLetter = selected[idx]?.reviewerChosenLetter;
+    if (revLetter) {
+      const matchedOpt = pq.options.find((o) => o.letter === revLetter);
+      if (matchedOpt) revTextByPreQuestion.set(pq, matchedOpt.text);
+    }
+  });
   const finalShuffled = shuffleQuestionsAndOptions(preShuffleQuestions, examType === 'GMAT');
 
-  // Re-align selected candidates to final shuffled order by matching stem safely
+  // Re-align selected candidates and mapped reviewer picks to final shuffled order by matching stem safely
   const matchedSet = new Set<InternalCandidate>();
+  const mappedRevLetterByCand = new Map<InternalCandidate, string>();
   const orderedSelected: InternalCandidate[] = finalShuffled.map((fq) => {
     const match =
       selected.find((c) => !matchedSet.has(c) && c.question.stem === fq.stem) ||
       selected.find((c) => !matchedSet.has(c)) ||
       selected[0];
     matchedSet.add(match);
+    if (match.reviewerChosenLetter) {
+      const preIdx = selected.indexOf(match);
+      const preQ = preIdx !== -1 ? preShuffleQuestions[preIdx] : undefined;
+      const revOptText = preQ ? revTextByPreQuestion.get(preQ) : undefined;
+      const postOpt = revOptText ? fq.options.find((o) => o.text === revOptText) : undefined;
+      if (postOpt) {
+        mappedRevLetterByCand.set(match, postOpt.letter);
+      }
+    }
     return match;
   });
 
@@ -3170,7 +3338,7 @@ export async function generateRcQuestions(
       passedOn: cand.passedOn || (cand.status === 'reviewed' ? 'initial' : 'none'),
       issues: cand.issues,
       intendedLetter: fq.correctLetter,
-      reviewerChosenLetter: cand.reviewerChosenLetter,
+      reviewerChosenLetter: mappedRevLetterByCand.get(cand) ?? cand.reviewerChosenLetter,
       evidenceQuote: cand.evidence || undefined,
       reviewerQuote: cand.reviewerQuote || undefined,
       optionTexts: fq.options.map((o) => ({ letter: o.letter, text: o.text }))
@@ -3211,33 +3379,45 @@ export async function generateRcQuestions(
   const revName = finalReviewerUsed === 'groq' ? 'Groq' : finalReviewerUsed === 'gemini' ? 'Gemini' : 'no reviewer';
   const budgetNote = timeBudgetReached ? ' Time budget reached before all stages finished.' : '';
 
+  const initReviewed = reviewerProof.initialQuestionsReviewed ?? reviewerProof.questionsReviewed;
+  const reReviewed = reviewerProof.reReviewQuestionsReviewed ?? 0;
+  const reviewedPhrase =
+    reReviewed > 0
+      ? `${initReviewed} candidate${initReviewed === 1 ? '' : 's'} (+ ${reReviewed} re-review${reReviewed === 1 ? '' : 's'})`
+      : `${initReviewed} candidate${initReviewed === 1 ? '' : 's'}`;
+
+  const rigorFocusNote = buildRigorFocusNote(assemblyMode);
+  diagnostics.rigorLevel = difficulty;
+  diagnostics.focusMode = focusMode;
+  diagnostics.rigorFocusNote = rigorFocusNote;
+
   let summary = '';
   if (assemblyMode === 'rule_based') {
     summary = timeBudgetReached
-      ? `Time budget reached before usable AI questions completed, so ${finalShuffled.length} rule-based questions were used.`
-      : `Gemini could not complete usable questions, so ${finalShuffled.length} rule-based questions were used.`;
+      ? `Time budget reached before usable AI questions completed, so ${finalShuffled.length} rule-based questions were used. ${rigorFocusNote}`
+      : `Gemini could not complete usable questions, so ${finalShuffled.length} rule-based questions were used. ${rigorFocusNote}`;
   } else if (assemblyMode === 'hybrid') {
     const aiParts: string[] = [];
     if (verifiedTotal > 0) aiParts.push(`${verifiedTotal} passed ${revName} review`);
     if (unreviewedCount > 0) aiParts.push(`${unreviewedCount} not independently reviewed`);
     const aiDetail = aiParts.length > 0 ? aiParts.join(', ') : `${targetCount - ruleBasedCount} AI`;
-    summary = `${badgeLabel}. Gemini wrote ${retCount} candidates (${aiDetail}) and ${ruleBasedCount} rule-based question(s) filled remaining slots.${budgetNote}`;
+    summary = `${badgeLabel}. Gemini wrote ${retCount} candidates (${aiDetail}) and ${ruleBasedCount} rule-based question(s) filled remaining slots.${budgetNote} ${rigorFocusNote}`;
   } else if (assemblyMode === 'ai_unreviewed') {
     if (timeBudgetReached) {
-      summary = `${badgeLabel}. Time budget reached during review/repair: ${verifiedTotal} passed review and ${unreviewedCount} structurally checked AI question(s) were selected without completed review.`;
+      summary = `${badgeLabel}. Time budget reached during review/repair: ${verifiedTotal} passed review and ${unreviewedCount} structurally checked AI question(s) were selected without completed review. ${rigorFocusNote}`;
     } else if (!doubleCheck) {
-      summary = `${badgeLabel}. Gemini wrote ${retCount} candidates with blind review turned off; ${finalShuffled.length} AI questions were selected.`;
+      summary = `${badgeLabel}. Gemini wrote ${retCount} candidates with blind review turned off; ${finalShuffled.length} AI questions were selected. ${rigorFocusNote}`;
     } else {
-      summary = `${badgeLabel}. Reviewers were unavailable, so ${finalShuffled.length} structurally checked AI questions were selected.`;
+      summary = `${badgeLabel}. Reviewers were unavailable, so ${finalShuffled.length} structurally checked AI questions were selected. ${rigorFocusNote}`;
     }
   } else if (finalReviewerUsed === 'gemini' && groqUnavailable) {
     const groqSkipReason =
       diagnostics.groqFailureClass === 'passage_too_long'
         ? 'Passage is too long for one Groq request'
         : diagnostics.groqFailureMessage || 'Groq was unavailable';
-    summary = `${badgeLabel}. ${groqSkipReason}, so Gemini reviewed the ${retCount} candidates. ${finalShuffled.length} were selected: ${reviewedCleanCount} passed review${repairedCount > 0 ? `, ${repairedCount} repaired & passed` : ''}.${budgetNote}`;
+    summary = `${badgeLabel}. ${groqSkipReason}, so Gemini reviewed ${reviewedPhrase}. ${finalShuffled.length} were selected: ${reviewedCleanCount} passed review${repairedCount > 0 ? `, ${repairedCount} repaired & passed` : ''}.${budgetNote} ${rigorFocusNote}`;
   } else {
-    summary = `${badgeLabel}. Gemini wrote ${retCount} candidates and ${revName} reviewed ${reviewerProof.questionsReviewed}. ${finalShuffled.length} were selected: ${reviewedCleanCount} passed review${repairedCount > 0 ? `, ${repairedCount} repaired & passed` : ''}.${budgetNote}`;
+    summary = `${badgeLabel}. Gemini wrote ${retCount} candidates and ${revName} reviewed ${reviewedPhrase}. ${finalShuffled.length} were selected: ${reviewedCleanCount} passed review${repairedCount > 0 ? `, ${repairedCount} repaired & passed` : ''}.${budgetNote} ${rigorFocusNote}`;
   }
   diagnostics.summary = summary;
 
@@ -3285,7 +3465,45 @@ export async function generateRcQuestions(
 // Part E: Pure Spoiler-Safe Diagnostics Text Builders (used by PlayerPage & tests)
 // ============================================================================
 
-const QUESTION_TYPE_REGEX = /\b(Main Idea|Inference|Paragraph Function|Tone & Attitude|Strengthen \/ Weaken|Detail & Logic|Vocabulary in Context)\b/gi;
+const escapeRegexLiteral = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const ARCHETYPE_NAMES_SORTED = [
+  'Vocabulary in Context',
+  'Strengthen / Weaken',
+  'Paragraph Function',
+  'Tone & Attitude',
+  'Detail & Logic',
+  'Inference',
+  'Main Idea'
+]
+  .map(escapeRegexLiteral)
+  .join('|');
+const SUBTYPE_IDS_SORTED = [...QUESTION_CATALOG]
+  .map((c) => c.id)
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegexLiteral)
+  .join('|');
+const SUBTYPE_LABELS_SORTED = [...QUESTION_CATALOG]
+  .map((c) => c.label)
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegexLiteral)
+  .join('|');
+
+// Leading capture group avoids lookbehind so older Safari versions never throw a module-load SyntaxError.
+const QUESTION_TYPE_REGEX = new RegExp(
+  `(^|[^\\p{L}\\p{N}_])(${ARCHETYPE_NAMES_SORTED})(?![\\p{L}\\p{N}_])`,
+  'giu'
+);
+const SUBTYPE_ID_REGEX = new RegExp(
+  `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_IDS_SORTED})(?![\\p{L}\\p{N}_])`,
+  'giu'
+);
+const SUBTYPE_LABEL_REGEX = new RegExp(
+  `(^|[^\\p{L}\\p{N}_])(${SUBTYPE_LABELS_SORTED})(?![\\p{L}\\p{N}_])`,
+  'giu'
+);
+const SUBTYPE_FIELD_REGEX = /\b(subtypeId|subtype)\s*[:=]\s*["']?[a-z_]+["']?/gi;
+const FOCUS_LABEL_REGEX =
+  /\bFocus:\s*(Balanced Exam Mix|Inference & Implicit Logic|Main Idea & Structure|Inference & Logic Heavy|Argument Structure)\b/gi;
 
 /**
  * Strips any option letters, keys, question-type spoilers, or quotes before test submission,
@@ -3304,8 +3522,18 @@ export function sanitizeDiagnosticsText(
         .filter(Boolean)
         .every((tok) => /^[A-E]$/.test(tok));
 
+    const stashedFocusLabels: string[] = [];
+    out = out.replace(FOCUS_LABEL_REGEX, (m) => {
+      const idx = stashedFocusLabels.length;
+      stashedFocusLabels.push(m);
+      return `@@FOCUS_MODE_${idx}@@`;
+    });
+
     out = out
-      .replace(QUESTION_TYPE_REGEX, 'Question')
+      .replace(SUBTYPE_LABEL_REGEX, '$1Question')
+      .replace(QUESTION_TYPE_REGEX, '$1Question')
+      .replace(SUBTYPE_ID_REGEX, '$1question_type')
+      .replace(SUBTYPE_FIELD_REGEX, 'subtype masked')
       .replace(
         /\(\s*([A-E](?:\s*,\s*[A-E])*(?:\s*,?\s*(?:and|or)\s+[A-E])?)\s+in\s+addition\s+to\s+([A-E])\s*\)/g,
         '(multiple options)'
@@ -3345,6 +3573,10 @@ export function sanitizeDiagnosticsText(
           ? m
           : '"[excerpt hidden until submit]"';
       });
+
+    if (stashedFocusLabels.length > 0) {
+      out = out.replace(/@@FOCUS_MODE_(\d+)@@/g, (_, idx) => stashedFocusLabels[Number(idx)] || '');
+    }
   }
   return out;
 }
@@ -3512,7 +3744,8 @@ export function formatDiagnosticsCopyText(
     `Label: ${formatAssemblyBadgeLabel(test)}`,
     `Summary: ${summary}`,
     `Source: ${test.generation_source || 'N/A'}${diag.assemblyMode ? ` (${diag.assemblyMode})` : ''}`,
-    `Total Time: ${diag.totalDurationMs !== undefined ? `${diag.totalDurationMs} ms` : 'N/A'}`
+    `Total Time: ${diag.totalDurationMs !== undefined ? `${diag.totalDurationMs} ms` : 'N/A'}`,
+    ...(diag.rigorFocusNote ? [`Rigor & Focus: ${sanitize(diag.rigorFocusNote)}`] : [])
   ];
 
   lines.push('');
@@ -3549,7 +3782,14 @@ export function formatDiagnosticsCopyText(
   lines.push(
     `- Word Count Sent vs Source: ${proof?.reviewerPassageWordCount ?? 0} / ${proof?.sourcePassageWordCount ?? diag.sourcePassageWordCount ?? 'N/A'}`
   );
-  lines.push(`- Questions Reviewed: ${proof?.questionsReviewed ?? diag.questionsChecked ?? 0}`);
+  const initRevCopy = proof?.initialQuestionsReviewed ?? proof?.questionsReviewed ?? diag.questionsChecked ?? 0;
+  const reRevCopy = proof?.reReviewQuestionsReviewed ?? 0;
+  lines.push(
+    `- Questions Reviewed: ${initRevCopy}${reRevCopy > 0 ? ` (+ ${reRevCopy} re-review${reRevCopy === 1 ? '' : 's'})` : ''}`
+  );
+  if (diag.structuralFailureCount !== undefined) {
+    lines.push(`- Initial Structural Failures: ${diag.structuralFailureCount}`);
+  }
   if (proof?.optionsShortened) {
     lines.push(`- Options Shortened for Token Limit: yes (full passage preserved)`);
   }
@@ -3578,11 +3818,16 @@ export function formatDiagnosticsCopyText(
     lines.push('Per-Question Report:');
     for (const qd of diag.questionDetails) {
       const qLabel = qd.finalNumber ? `Q${qd.finalNumber}` : `Dropped (${qd.id})`;
-      const typeLabel = submitted && qd.questionType ? ` [${qd.questionType}]` : '';
+      const subLabel = qd.subtypeId ? SUBTYPE_BY_ID.get(qd.subtypeId)?.label : undefined;
+      const typeLabel = submitted && qd.questionType
+        ? ` [${qd.questionType}${subLabel ? ` — ${subLabel}` : ''}]`
+        : '';
       const passInfo = qd.passedOn && qd.passedOn !== 'none' ? ` (on ${qd.passedOn})` : '';
       const issueStr =
         qd.issues && qd.issues.length > 0
-          ? qd.issues.map((i) => `${sanitize(i.plainText)} -> ${i.action}`).join('; ')
+          ? qd.issues
+              .map((i) => `${sanitize(submitted && i.postSubmitDetail ? i.postSubmitDetail : i.plainText)} -> ${i.action}`)
+              .join('; ')
           : 'No issues';
       lines.push(`- ${qLabel}${typeLabel}: ${formatQuestionStatusLabel(qd.status)}${passInfo} — ${issueStr}`);
       if (submitted) {

@@ -1388,7 +1388,10 @@ export default function PlayerPage() {
                       </div>
                       <div className="flex justify-between gap-2">
                         <span style={{ color: 'var(--color-text-muted)' }}>Questions reviewed</span>
-                        <span className="font-mono">{diag.reviewerProof?.questionsReviewed ?? diag.questionsChecked ?? 0}</span>
+                        <span className="font-mono">
+                          {diag.reviewerProof?.initialQuestionsReviewed ?? diag.reviewerProof?.questionsReviewed ?? diag.questionsChecked ?? 0}
+                          {diag.reviewerProof?.reReviewQuestionsReviewed ? ` (+ ${diag.reviewerProof.reReviewQuestionsReviewed} re-review${diag.reviewerProof.reReviewQuestionsReviewed === 1 ? '' : 's'})` : ''}
+                        </span>
                       </div>
                       {diag.reviewerProof?.optionsShortened && (
                         <div className="text-[11px] font-medium" style={{ color: 'var(--color-warn)' }}>
@@ -1481,7 +1484,7 @@ export default function PlayerPage() {
                               <ul className="list-disc pl-4 space-y-0.5" style={{ color: 'var(--color-text-soft)' }}>
                                 {qd.issues.map((iss, iIdx) => (
                                   <li key={iIdx} className="break-words">
-                                    {sanitize(iss.plainText)}{' '}
+                                    {sanitize(submitted && iss.postSubmitDetail ? iss.postSubmitDetail : iss.plainText)}{' '}
                                     <span className="font-mono text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
                                       [{actionLabel(iss.action)}]
                                     </span>

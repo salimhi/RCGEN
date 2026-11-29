@@ -29,6 +29,7 @@ export const SUBTYPE_OPERATIONS: Record<string, CognitiveOperation> = {
   attitude: 'interpret',
   para_function: 'interpret',
   example_role: 'interpret',
+  negative_example_role: 'interpret',
   word_meaning: 'interpret',
   phrase_meaning: 'interpret',
 
@@ -41,14 +42,17 @@ export const SUBTYPE_OPERATIONS: Record<string, CognitiveOperation> = {
 
   // synthesize: combining ideas across paragraphs, overarching purpose, structure
   central_idea: 'synthesize',
+  summary: 'synthesize',
   title: 'synthesize',
   primary_purpose: 'synthesize',
   structure: 'synthesize',
+  idea_relation: 'synthesize',
 
   // evaluate: critically testing assumptions, support, or vulnerability of arguments
   assumption: 'evaluate',
   strengthen: 'evaluate',
-  weaken: 'evaluate'
+  weaken: 'evaluate',
+  counter_evidence: 'evaluate'
 };
 
 /**
@@ -61,9 +65,11 @@ export const DEEP_SUBTYPES: ReadonlySet<string> = new Set([
   'author_agrees',
   'author_least_agrees',
   'application',
+  'idea_relation',
   'assumption',
   'strengthen',
-  'weaken'
+  'weaken',
+  'counter_evidence'
 ]);
 
 /**
@@ -72,6 +78,7 @@ export const DEEP_SUBTYPES: ReadonlySet<string> = new Set([
  */
 export const MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES: ReadonlySet<string> = new Set([
   'central_idea',
+  'summary',
   'title',
   'primary_purpose',
   'can_be_inferred',
@@ -79,9 +86,11 @@ export const MULTI_PARAGRAPH_ELIGIBLE_SUBTYPES: ReadonlySet<string> = new Set([
   'author_least_agrees',
   'application',
   'structure',
+  'idea_relation',
   'assumption',
   'strengthen',
-  'weaken'
+  'weaken',
+  'counter_evidence'
 ]);
 
 /**
@@ -128,9 +137,43 @@ export interface QuestionSlot {
   operation: CognitiveOperation;
 }
 
+export type FocusFamily = 'INFERENCE' | 'STRUCTURE' | 'NEITHER';
+
+export const INFERENCE_FAMILY: ReadonlySet<string> = new Set([
+  'can_be_inferred',
+  'cannot_be_inferred',
+  'author_agrees',
+  'author_least_agrees',
+  'application',
+  'assumption',
+  'strengthen',
+  'weaken',
+  'counter_evidence'
+]);
+
+export const STRUCTURE_FAMILY: ReadonlySet<string> = new Set([
+  'central_idea',
+  'title',
+  'primary_purpose',
+  'summary',
+  'para_function',
+  'example_role',
+  'negative_example_role',
+  'structure',
+  'idea_relation',
+  'attitude'
+]);
+
+export function getSubtypeFocusFamily(id: string): FocusFamily {
+  if (INFERENCE_FAMILY.has(id)) return 'INFERENCE';
+  if (STRUCTURE_FAMILY.has(id)) return 'STRUCTURE';
+  return 'NEITHER';
+}
+
 export interface QuestionPlan {
   exam: ExamType;
   difficulty: string;
+  focusMode?: string;
   slots: QuestionSlot[];
   signature: string;
   forced?: boolean;
@@ -151,41 +194,84 @@ export interface QuestionPlan {
  */
 export const SUBTYPE_WEIGHTS: Record<string, { CAT: number; GMAT: number }> = {
   // Main Idea
-  central_idea: { CAT: 3, GMAT: 3 },
-  title: { CAT: 1, GMAT: 1 },
-  primary_purpose: { CAT: 2, GMAT: 2 },
+  central_idea: { CAT: 2.5, GMAT: 3 },
+  summary: { CAT: 2.5, GMAT: 0 },
+  title: { CAT: 0.5, GMAT: 1 },
+  primary_purpose: { CAT: 1.6, GMAT: 2 },
 
   // Inference
-  can_be_inferred: { CAT: 3, GMAT: 3 },
-  cannot_be_inferred: { CAT: 2, GMAT: 2 },
-  author_agrees: { CAT: 2, GMAT: 2 },
-  author_least_agrees: { CAT: 2, GMAT: 2 },
-  application: { CAT: 1, GMAT: 1 },
+  can_be_inferred: { CAT: 2.7, GMAT: 3 },
+  cannot_be_inferred: { CAT: 0.78, GMAT: 2 },
+  author_agrees: { CAT: 1.8, GMAT: 2 },
+  author_least_agrees: { CAT: 0.78, GMAT: 2 },
+  application: { CAT: 0.8, GMAT: 1 },
 
   // Detail & Logic
-  according_to: { CAT: 3, GMAT: 3 },
-  not_according_to: { CAT: 1, GMAT: 1 },
+  according_to: { CAT: 1.4, GMAT: 3 },
+  not_according_to: { CAT: 0.35, GMAT: 1 },
 
   // Tone & Attitude
-  attitude: { CAT: 2, GMAT: 2 },
+  attitude: { CAT: 2.0, GMAT: 2 },
 
   // Paragraph Function
-  para_function: { CAT: 2, GMAT: 2 },
-  example_role: { CAT: 2, GMAT: 2 },
-  structure: { CAT: 1, GMAT: 1 },
+  para_function: { CAT: 1.1, GMAT: 2 },
+  example_role: { CAT: 1.0, GMAT: 2 },
+  negative_example_role: { CAT: 0.55, GMAT: 0 },
+  idea_relation: { CAT: 1.0, GMAT: 0 },
+  structure: { CAT: 0.75, GMAT: 1 },
 
-  // Vocabulary in Context (CAT tuned to 0.7 each -> ~20-25% plan appearance)
-  word_meaning: { CAT: 0.7, GMAT: 2 },
-  phrase_meaning: { CAT: 0.7, GMAT: 2 },
+  // Vocabulary in Context
+  word_meaning: { CAT: 0.35, GMAT: 2 },
+  phrase_meaning: { CAT: 0.35, GMAT: 2 },
 
-  // Strengthen / Weaken (CAT tuned to 0.4 each -> ~10-15% plan appearance)
-  assumption: { CAT: 0.4, GMAT: 1 },
-  strengthen: { CAT: 0.4, GMAT: 1 },
-  weaken: { CAT: 0.4, GMAT: 1 }
+  // Strengthen / Weaken
+  assumption: { CAT: 0.36, GMAT: 1 },
+  strengthen: { CAT: 0.36, GMAT: 1 },
+  weaken: { CAT: 0.36, GMAT: 1 },
+  counter_evidence: { CAT: 0.36, GMAT: 0 }
 };
 
 export function getSubtypeWeight(id: string, exam: ExamType): number {
   return SUBTYPE_WEIGHTS[id]?.[exam] ?? 1;
+}
+
+export function getEffectiveSubtypeWeight(id: string, exam: ExamType, focusMode?: string): number {
+  const base = getSubtypeWeight(id, exam);
+  if (exam === 'CAT' && focusMode === 'Main Idea & Structure' && id === 'attitude') {
+    return base * 0.3;
+  }
+  return base;
+}
+
+export function isSubtypeAllowedForMode(
+  item: SubtypeCatalogItem,
+  exam: ExamType,
+  difficulty?: string,
+  focusMode?: string
+): boolean {
+  if (getSubtypeWeight(item.id, exam) <= 0) return false;
+  const op = item.operation || SUBTYPE_OPERATIONS[item.id];
+  if (difficulty === 'Brutal' && op === 'locate') return false;
+  if (exam === 'CAT' && focusMode === 'Inference & Implicit Logic' && op === 'locate') return false;
+  return true;
+}
+
+export function meetsFocusQuota(
+  subtypes: SubtypeCatalogItem[],
+  exam: ExamType,
+  focusMode?: string
+): boolean {
+  if (exam !== 'CAT' || !focusMode || focusMode === 'Balanced Exam Mix') return true;
+  const infCount = subtypes.filter((s) => getSubtypeFocusFamily(s.id) === 'INFERENCE').length;
+  const strCount = subtypes.filter((s) => getSubtypeFocusFamily(s.id) === 'STRUCTURE').length;
+  if (focusMode === 'Inference & Implicit Logic') {
+    const hasLocate = subtypes.some((s) => (s.operation || SUBTYPE_OPERATIONS[s.id]) === 'locate');
+    return infCount >= 2 && strCount <= 1 && !hasLocate;
+  }
+  if (focusMode === 'Main Idea & Structure') {
+    return strCount >= 2 && infCount <= 1;
+  }
+  return true;
 }
 
 export const QUESTION_CATALOG: SubtypeCatalogItem[] = [
@@ -353,6 +439,38 @@ export const QUESTION_CATALOG: SubtypeCatalogItem[] = [
     weight: 1,
     flags: {},
     stemHint: 'Which of the following, if true, would most seriously weaken the argument?'
+  },
+  {
+    id: 'summary',
+    label: 'Best summary of the passage',
+    archetype: 'Main Idea',
+    weight: 1,
+    flags: { global: true },
+    stemHint: 'Which one of the following best summarises the passage and its overarching line of reasoning?'
+  },
+  {
+    id: 'idea_relation',
+    label: 'Logical relation between claims or parts',
+    archetype: 'Paragraph Function',
+    weight: 1,
+    flags: {},
+    stemHint: "How does the claim or phenomenon mentioned in one part of the passage relate to the author's question or argument in another part?"
+  },
+  {
+    id: 'negative_example_role',
+    label: 'Negative function of an example or mention',
+    archetype: 'Paragraph Function',
+    weight: 1,
+    flags: { negative: true, needs_example: true },
+    stemHint: "The author mentions '...' primarily in order to do all of the following EXCEPT:"
+  },
+  {
+    id: 'counter_evidence',
+    label: 'Challenge to a cited view or hypothesis',
+    archetype: 'Strengthen / Weaken',
+    weight: 1,
+    flags: {},
+    stemHint: 'Which of the following, if true, would most seriously undermine a specific hypothesis, explanation, or viewpoint discussed in the passage?'
   }
 ];
 
@@ -395,7 +513,9 @@ export function validateSubtypeList(
   subtypes: SubtypeCatalogItem[],
   exam: ExamType,
   allowSubstitutedStrengthenWeakenForGmat = false,
-  allowDeepWaived = false
+  allowDeepWaived = false,
+  difficulty?: string,
+  focusMode?: string
 ): { valid: boolean; reason?: string } {
   const expectedCount = exam === 'GMAT' ? 5 : 4;
   if (subtypes.length !== expectedCount) {
@@ -410,6 +530,13 @@ export function validateSubtypeList(
   let strengthenWeakenCount = 0;
 
   for (const s of subtypes) {
+    if (getSubtypeWeight(s.id, exam) <= 0) {
+      return { valid: false, reason: `Subtype ${s.id} is disabled (weight <= 0) for ${exam}` };
+    }
+    const op = s.operation || SUBTYPE_OPERATIONS[s.id];
+    if (difficulty === 'Brutal' && op === 'locate') {
+      return { valid: false, reason: `Subtype ${s.id} (locate) is disallowed under Brutal rigor` };
+    }
     if (ids.has(s.id)) {
       return { valid: false, reason: `Duplicate subtype: ${s.id}` };
     }
@@ -480,6 +607,10 @@ export function validateSubtypeList(
     }
   }
 
+  if (!meetsFocusQuota(subtypes, exam, focusMode)) {
+    return { valid: false, reason: `Plan does not meet focus quota for "${focusMode}"` };
+  }
+
   return { valid: true };
 }
 
@@ -491,7 +622,7 @@ export function verifyPlanConstraints(plan: QuestionPlan): { valid: boolean; rea
   }
 
   const primaries = plan.slots.map((s) => s.primary);
-  const baseVal = validateSubtypeList(primaries, plan.exam);
+  const baseVal = validateSubtypeList(primaries, plan.exam, false, false, plan.difficulty, plan.focusMode);
   if (!baseVal.valid) return baseVal;
 
   const multiSlots = plan.slots.filter((s) => s.multiParagraph);
@@ -515,19 +646,27 @@ export function verifyPlanConstraints(plan: QuestionPlan): { valid: boolean; rea
   return { valid: true };
 }
 
-function weightedDraw(
+export function weightedDraw(
   items: SubtypeCatalogItem[],
   exam: ExamType,
-  rng: (items?: SubtypeCatalogItem[]) => number
+  rng: (items?: SubtypeCatalogItem[]) => number,
+  focusMode?: string
 ): SubtypeCatalogItem {
-  const totalWeight = items.reduce((sum, item) => sum + getSubtypeWeight(item.id, exam), 0);
-  let r = (rng as any)(items) * totalWeight;
-  for (const item of items) {
-    const w = getSubtypeWeight(item.id, exam);
+  const positiveItems = items.filter((item) => getEffectiveSubtypeWeight(item.id, exam, focusMode) > 0);
+  if (positiveItems.length === 0) {
+    throw new Error(`No positive-weight subtypes available for ${exam}`);
+  }
+  const totalWeight = positiveItems.reduce(
+    (sum, item) => sum + getEffectiveSubtypeWeight(item.id, exam, focusMode),
+    0
+  );
+  let r = (rng as any)(positiveItems) * totalWeight;
+  for (const item of positiveItems) {
+    const w = getEffectiveSubtypeWeight(item.id, exam, focusMode);
     if (r < w) return item;
     r -= w;
   }
-  return items[items.length - 1];
+  return positiveItems[positiveItems.length - 1];
 }
 
 function shuffleArray<T>(arr: T[], rng: () => number): T[] {
@@ -545,24 +684,37 @@ function shuffleArray<T>(arr: T[], rng: () => number): T[] {
 export function forceValidPlan(
   exam: ExamType,
   difficulty: string,
-  rng: () => number = cryptoRng
+  rng: () => number = cryptoRng,
+  focusMode: string = 'Balanced Exam Mix'
 ): QuestionPlan {
   const isGmat = exam === 'GMAT';
+  const noLocate = difficulty === 'Brutal' || (!isGmat && focusMode === 'Inference & Implicit Logic');
+  const thirdSlot = noLocate
+    ? SUBTYPE_BY_ID.get('word_meaning')!
+    : SUBTYPE_BY_ID.get('according_to')!;
+
   // Deterministic catalog items meeting 100% of constraints
   const primaries: SubtypeCatalogItem[] = isGmat
     ? [
         SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
         SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
-        SUBTYPE_BY_ID.get('according_to')!,    // locate (count: 1 <= 2)
+        thirdSlot,
         SUBTYPE_BY_ID.get('attitude')!,        // interpret
         SUBTYPE_BY_ID.get('strengthen')!       // evaluate, deep, multi-eligible, GMAT SW
       ]
-    : [
-        SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
-        SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
-        SUBTYPE_BY_ID.get('according_to')!,    // locate (count: 1 <= 1)
-        SUBTYPE_BY_ID.get('attitude')!         // interpret
-      ];
+    : focusMode === 'Inference & Implicit Logic'
+      ? [
+          SUBTYPE_BY_ID.get('can_be_inferred')!,
+          SUBTYPE_BY_ID.get('author_agrees')!,
+          SUBTYPE_BY_ID.get('central_idea')!,
+          SUBTYPE_BY_ID.get('strengthen')!
+        ]
+      : [
+          SUBTYPE_BY_ID.get('central_idea')!,  // synthesize, global, multi-eligible
+          SUBTYPE_BY_ID.get('can_be_inferred')!, // infer, deep, multi-eligible
+          thirdSlot,
+          SUBTYPE_BY_ID.get('attitude')!         // interpret
+        ];
 
   const shuffledPrimaries = shuffleArray(primaries, rng);
   const slots: QuestionSlot[] = [];
@@ -576,7 +728,7 @@ export function forceValidPlan(
     let b2: SubtypeCatalogItem;
 
     if (isSw) {
-      b1 = SUBTYPE_BY_ID.get('according_to')!;
+      b1 = noLocate ? SUBTYPE_BY_ID.get('word_meaning')! : SUBTYPE_BY_ID.get('according_to')!;
       b2 = SUBTYPE_BY_ID.get('can_be_inferred')!;
     } else if (isDeep) {
       // Deep slot backups must also be deep
@@ -622,6 +774,7 @@ export function forceValidPlan(
   return {
     exam,
     difficulty,
+    ...(focusMode && focusMode !== 'Balanced Exam Mix' ? { focusMode } : {}),
     slots,
     signature: slots.map((s) => s.primary.archetype).join(' | '),
     forced: true
@@ -634,9 +787,14 @@ export function forceValidPlan(
 export function planQuestions(
   exam: ExamType,
   difficulty: string,
-  rng: () => number = cryptoRng
+  rng: () => number = cryptoRng,
+  focusMode: string = 'Balanced Exam Mix'
 ): QuestionPlan {
   const targetCount = exam === 'GMAT' ? 5 : 4;
+  const effectiveFocus = exam === 'CAT' ? focusMode : 'Balanced Exam Mix';
+  const isDefaultDraw = difficulty !== 'Brutal' && (!effectiveFocus || effectiveFocus === 'Balanced Exam Mix');
+  const activeFocusParam = isDefaultDraw ? undefined : effectiveFocus;
+  const activeDiffParam = difficulty === 'Brutal' ? 'Brutal' : undefined;
   let lastPlans: string[] = [];
 
   if (typeof localStorage !== 'undefined') {
@@ -662,13 +820,22 @@ export function planQuestions(
 
       // For GMAT, exactly one slot must come from Strengthen / Weaken
       if (isGmat) {
-        const swGroup = QUESTION_CATALOG.filter((c) => c.archetype === 'Strengthen / Weaken');
-        primaries.push(weightedDraw(swGroup, exam, rng));
+        const swGroup = QUESTION_CATALOG.filter(
+          (c) => c.archetype === 'Strengthen / Weaken' && isSubtypeAllowedForMode(c, exam, activeDiffParam, activeFocusParam)
+        );
+        primaries.push(weightedDraw(swGroup, exam, rng, activeFocusParam));
       }
 
       // Fill remaining slots
       while (primaries.length < targetCount) {
+        const currentInf = primaries.filter((p) => getSubtypeFocusFamily(p.id) === 'INFERENCE').length;
+        const currentStr = primaries.filter((p) => getSubtypeFocusFamily(p.id) === 'STRUCTURE').length;
+        const slotsLeft = targetCount - primaries.length;
+
         const candidateItems = QUESTION_CATALOG.filter((c) => {
+          // Mode & exam guard: weight 0 and Brutal/Inference locate exclusion
+          if (!isSubtypeAllowedForMode(c, exam, activeDiffParam, activeFocusParam)) return false;
+
           // No duplicate subtype
           if (primaries.some((p) => p.id === c.id)) return false;
 
@@ -693,14 +860,25 @@ export function planQuestions(
             if (primaries.some((p) => p.archetype === 'Strengthen / Weaken')) return false;
           }
 
+          // Focus quotas (CAT only when focus != Balanced)
+          if (exam === 'CAT' && activeFocusParam === 'Inference & Implicit Logic') {
+            if (getSubtypeFocusFamily(c.id) === 'STRUCTURE' && currentStr >= 1) return false;
+            const needInf = Math.max(0, 2 - currentInf);
+            if (getSubtypeFocusFamily(c.id) !== 'INFERENCE' && slotsLeft - 1 < needInf) return false;
+          } else if (exam === 'CAT' && activeFocusParam === 'Main Idea & Structure') {
+            if (getSubtypeFocusFamily(c.id) === 'INFERENCE' && currentInf >= 1) return false;
+            const needStr = Math.max(0, 2 - currentStr);
+            if (getSubtypeFocusFamily(c.id) !== 'STRUCTURE' && slotsLeft - 1 < needStr) return false;
+          }
+
           return true;
         });
 
         if (candidateItems.length === 0) break;
-        primaries.push(weightedDraw(candidateItems, exam, rng));
+        primaries.push(weightedDraw(candidateItems, exam, rng, activeFocusParam));
       }
 
-      const val = validateSubtypeList(primaries, exam);
+      const val = validateSubtypeList(primaries, exam, false, false, activeDiffParam, activeFocusParam);
       if (val.valid) break;
     }
 
@@ -718,12 +896,13 @@ export function planQuestions(
       const isPrimaryDeep = DEEP_SUBTYPES.has(primary.id);
 
       let backupCandidates = QUESTION_CATALOG.filter((cand) => {
+        if (!isSubtypeAllowedForMode(cand, exam, activeDiffParam, activeFocusParam)) return false;
         if (cand.archetype === primary.archetype) return false;
         if (otherPrimaries.some((p) => p.id === cand.id)) return false;
 
-        // Check if substituting this candidate preserves validity
+        // Check if substituting this candidate preserves validity & focus quota
         const simulatedList = [...otherPrimaries, cand];
-        const res = validateSubtypeList(simulatedList, exam, isGmatSwSlot);
+        const res = validateSubtypeList(simulatedList, exam, isGmatSwSlot, false, activeDiffParam, activeFocusParam);
         return res.valid;
       });
 
@@ -731,17 +910,33 @@ export function planQuestions(
       let backup2: SubtypeCatalogItem;
 
       if (isGmatSwSlot) {
-        // Spec rule: "for GMAT exactly one slot from the Strengthen / Weaken group (backup: according_to)"
-        const accTo = SUBTYPE_BY_ID.get('according_to')!;
-        backup1 = accTo;
-        const remainingCandidates = backupCandidates.filter(
-          (c) => c.id !== backup1.id && c.archetype !== primary.archetype
-        );
-        if (remainingCandidates.length === 0) {
-          backupsValid = false;
-          break;
+        if (difficulty === 'Brutal') {
+          if (backupCandidates.length < 2) {
+            backupsValid = false;
+            break;
+          }
+          backup1 = weightedDraw(backupCandidates, exam, rng, activeFocusParam);
+          const remainingCandidates = backupCandidates.filter(
+            (c) => c.id !== backup1.id && c.archetype !== primary.archetype
+          );
+          if (remainingCandidates.length === 0) {
+            backupsValid = false;
+            break;
+          }
+          backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
+        } else {
+          // Spec rule: "for GMAT exactly one slot from the Strengthen / Weaken group (backup: according_to)"
+          const accTo = SUBTYPE_BY_ID.get('according_to')!;
+          backup1 = accTo;
+          const remainingCandidates = backupCandidates.filter(
+            (c) => c.id !== backup1.id && c.archetype !== primary.archetype
+          );
+          if (remainingCandidates.length === 0) {
+            backupsValid = false;
+            break;
+          }
+          backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
         }
-        backup2 = weightedDraw(remainingCandidates, exam, rng);
       } else {
         // If primary is deep, prioritize backups that are also deep
         if (isPrimaryDeep) {
@@ -751,11 +946,25 @@ export function planQuestions(
           }
         }
 
+        // Focus-aware backups (CAT only when focus != Balanced)
+        const targetFam =
+          exam === 'CAT' && activeFocusParam === 'Inference & Implicit Logic'
+            ? 'INFERENCE'
+            : exam === 'CAT' && activeFocusParam === 'Main Idea & Structure'
+              ? 'STRUCTURE'
+              : null;
+        if (targetFam) {
+          const famCandidates = backupCandidates.filter((cand) => getSubtypeFocusFamily(cand.id) === targetFam);
+          if (famCandidates.length >= 2) {
+            backupCandidates = famCandidates;
+          }
+        }
+
         if (backupCandidates.length < 2) {
           backupsValid = false;
           break;
         }
-        backup1 = weightedDraw(backupCandidates, exam, rng);
+        backup1 = weightedDraw(backupCandidates, exam, rng, activeFocusParam);
         const remainingCandidates = backupCandidates.filter(
           (c) => c.id !== backup1.id && c.archetype !== primary.archetype
         );
@@ -763,7 +972,7 @@ export function planQuestions(
           backupsValid = false;
           break;
         }
-        backup2 = weightedDraw(remainingCandidates, exam, rng);
+        backup2 = weightedDraw(remainingCandidates, exam, rng, activeFocusParam);
       }
 
       slots.push({
@@ -800,6 +1009,7 @@ export function planQuestions(
     chosenPlan = {
       exam,
       difficulty,
+      ...(activeFocusParam ? { focusMode: activeFocusParam } : {}),
       slots,
       signature
     };
@@ -819,7 +1029,7 @@ export function planQuestions(
 
   // If no valid plan was found after attempts, force a guaranteed valid plan
   if (!chosenPlan) {
-    chosenPlan = forceValidPlan(exam, difficulty, rng);
+    chosenPlan = forceValidPlan(exam, difficulty, rng, focusMode);
   }
 
   // Update lastPlans in localStorage (up to 3)

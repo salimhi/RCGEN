@@ -76,17 +76,28 @@ import {
   MIN_DISTINCT_OPERATIONS,
   MIN_DEEP_SLOTS,
   REQUIRED_MULTI_PARAGRAPH_SLOTS,
-  getSubtypeWeight
+  getSubtypeWeight,
+  verifyPlanConstraints,
+  isSubtypeAllowedForMode,
+  meetsFocusQuota,
+  getSubtypeFocusFamily
 } from '../src/lib/questionPlan.ts';
+import {
+  pickExtraCandidateSubtypes,
+  buildUserPrompt,
+  buildTargetedRegenPrompt,
+  buildRigorPromptBlock,
+  GENERATION_JSON_SCHEMA
+} from '../src/lib/rcPrompt.ts';
 import { buildExamQuestions, normalizeParagraphs, detectTopic } from '../src/lib/ruleGenerator.ts';
-import { splitPassageIntoSentences } from '../src/lib/textNorm.ts';
+import { splitPassageIntoSentences, extractQuotedPhrases } from '../src/lib/textNorm.ts';
 import {
   fetchGroqChat,
   fetchGeminiChat,
   auditSingleTest,
   scrubSecret as scrubAuditSecret
 } from './audit-questions.mjs';
-import type { RCQuestion, ExamType } from '../src/types.ts';
+import { mapSubtypeToType, type RCQuestion, type ExamType, type DifficultyLevel } from '../src/types.ts';
 
 const SAMPLE_PASSAGE = [
   'Discussions of modern digital technology routinely begin from a reassuringly linear premise: that expanding access to networked information democratizes knowledge and levels epistemic playing fields. Across much of contemporary platform design, that expectation has functioned less as an empirical finding than as an organizing faith.',
@@ -3518,6 +3529,1372 @@ async function runAllTests(runSeed: number = 0x52434745) {
     // Extra-long passage is per-passage and should NOT poison shorter Groq passages later in session:
     assert.strictEqual(isGroqSessionFailed(), false, 'Long-passage Groq skip must not mark Groq globally broken');
     testPass('10.8: 16k limit shortens options only for long passages and skips Groq -> Gemini for extra-long passages');
+
+    // =========================================================================
+    // SECTION 11: PHASE 1 NEW SUBTYPES, EXAM GUARD, WEIGHTED SPARES & SPOILER SAFETY
+    // =========================================================================
+    console.log('\n--- 11. PHASE 1 NEW SUBTYPES, EXAM GUARD, WEIGHTED SPARES & SPOILER SAFETY ---');
+
+    // 11.1: 2,000 seeds per exam satisfy invariants, never pick weight-0 subtypes, and surface new CAT subtypes
+    console.log('  11.1: 2,000 seeds per exam satisfy invariants, weight-0 GMAT guard, and CAT new-subtype coverage...');
+    const newSubtypeIds = ['summary', 'counter_evidence', 'idea_relation', 'negative_example_role'];
+    for (const id of newSubtypeIds) {
+      assert.ok(SUBTYPE_BY_ID.has(id), `New subtype ${id} must exist in SUBTYPE_BY_ID`);
+      assert.ok(SUBTYPE_OPERATIONS[id], `New subtype ${id} must exist in SUBTYPE_OPERATIONS`);
+      assert.strictEqual(getSubtypeWeight(id, 'GMAT'), 0, `${id} expected GMAT weight 0`);
+      assert.ok(getSubtypeWeight(id, 'CAT') > 0, `${id} expected positive CAT weight`);
+    }
+
+    const rng11 = createSeededRng(runSeed ^ 11101);
+    const catPrimarySeen = new Set<string>();
+    const spareSequencesCat = new Set<string>();
+    for (let i = 0; i < 2000; i++) {
+      const catP = planQuestions('CAT', 'Challenging', rng11);
+      const valCat = verifyPlanConstraints(catP);
+      assert.strictEqual(valCat.valid, true, `CAT 2k seed ${i} constraint failed: ${valCat.reason}`);
+      const catSpares = pickExtraCandidateSubtypes(catP, 2, rng11);
+      assert.strictEqual(catSpares.length, 2, 'CAT plan must select 2 spares');
+      spareSequencesCat.add(catSpares.map((s) => s.id).join(','));
+      for (const s of catP.slots) {
+        assert.ok(getSubtypeWeight(s.primary.id, 'CAT') > 0);
+        catPrimarySeen.add(s.primary.id);
+        for (const b of s.backups) assert.ok(getSubtypeWeight(b.id, 'CAT') > 0);
+      }
+      for (const sp of catSpares) assert.ok(getSubtypeWeight(sp.id, 'CAT') > 0);
+
+      const gmatP = planQuestions('GMAT', 'Challenging', rng11);
+      const valGmat = verifyPlanConstraints(gmatP);
+      assert.strictEqual(valGmat.valid, true, `GMAT 2k seed ${i} constraint failed: ${valGmat.reason}`);
+      const gmatSpares = pickExtraCandidateSubtypes(gmatP, 2, rng11);
+      assert.strictEqual(gmatSpares.length, 2, 'GMAT plan must select 2 spares');
+      for (const s of gmatP.slots) {
+        assert.ok(getSubtypeWeight(s.primary.id, 'GMAT') > 0, `GMAT primary ${s.primary.id} had weight <= 0`);
+        assert.strictEqual(newSubtypeIds.includes(s.primary.id), false, `GMAT primary must never pick ${s.primary.id}`);
+        for (const b of s.backups) {
+          assert.ok(getSubtypeWeight(b.id, 'GMAT') > 0, `GMAT backup ${b.id} had weight <= 0`);
+          assert.strictEqual(newSubtypeIds.includes(b.id), false, `GMAT backup must never pick ${b.id}`);
+        }
+      }
+      for (const sp of gmatSpares) {
+        assert.ok(getSubtypeWeight(sp.id, 'GMAT') > 0, `GMAT spare ${sp.id} had weight <= 0`);
+        assert.strictEqual(newSubtypeIds.includes(sp.id), false, `GMAT spare must never pick ${sp.id}`);
+      }
+    }
+    for (const id of newSubtypeIds) {
+      assert.ok(catPrimarySeen.has(id), `Expected CAT 2,000-seed sweep to draw ${id} as primary`);
+    }
+    assert.ok(spareSequencesCat.size >= 8, `Expected weighted random spare variety (>=8 combos, got ${spareSequencesCat.size})`);
+    // Also test validateSubtypeList explicitly rejects any zero-weight subtype in GMAT
+    const badGmatList = [
+      SUBTYPE_BY_ID.get('central_idea')!,
+      SUBTYPE_BY_ID.get('can_be_inferred')!,
+      SUBTYPE_BY_ID.get('summary')!,
+      SUBTYPE_BY_ID.get('attitude')!,
+      SUBTYPE_BY_ID.get('strengthen')!
+    ];
+    assert.strictEqual(validateSubtypeList(badGmatList, 'GMAT').valid, false, 'validateSubtypeList must reject weight-0 GMAT subtype');
+    testPass('11.1: 2,000-seed invariants, GMAT weight-0 guard, new CAT subtypes & randomized spares verified');
+
+    // 11.2: GMAT targeted regeneration respects exam weight guard (never asks for weight-0 subtypes)
+    console.log('  11.2: Targeted regeneration respects exam weight guard (GMAT never requests weight-0 subtypes)...');
+    let regenPromptSeen112 = '';
+    let genCall112 = 0;
+    globalThis.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('api.groq.com')) {
+        return new Response(makeMockGroqResponse(allPassReviews), { status: 200 });
+      }
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (bodyStr.includes('TASK: Generate')) {
+        regenPromptSeen112 = bodyStr;
+        const r = { ...makeMockAiQuestions()[0], id: 'regen_1', subtypeId: 'attitude', stem: 'Author attitude fallback?' };
+        return new Response(makeMockGeminiApiResponse([r]), { status: 200 });
+      }
+      if (bodyStr.includes('Repair Candidate')) {
+        return new Response(makeMockGeminiApiResponse(makeMockAiQuestions().slice(0, 3)), { status: 200 });
+      }
+      genCall112++;
+      if (genCall112 === 1) {
+        // Produce only 4 GMAT questions so 1 triggers targeted regeneration (needed = 5)
+        const gmatInitial = makeMockAiQuestions().slice(0, 4).map((q, idx) => ({
+          ...q,
+          subtypeId: ['assumption', 'central_idea', 'can_be_inferred', 'according_to'][idx]
+        }));
+        return new Response(makeMockGeminiApiResponse(gmatInitial), { status: 200 });
+      }
+      return new Response(makeMockReviewerResponse(allPassReviews), { status: 200 });
+    };
+    const res112 = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'GMAT',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      doubleCheck: false
+    });
+    assert.strictEqual(res112.questions.length, 5);
+    assert.ok(regenPromptSeen112.includes('TASK: Generate'), 'Targeted regen prompt must have fired for missing GMAT slot');
+    for (const id of newSubtypeIds) {
+      assert.strictEqual(
+        regenPromptSeen112.includes(`Primary subtypeId: "${id}"`),
+        false,
+        `GMAT targeted regen must never request weight-0 subtype ${id}`
+      );
+    }
+    testPass('11.2: Targeted regeneration respects exam weight-0 guard for GMAT');
+
+    // 11.3: mapSubtypeToType handles Negative/EXCEPT detail, Relational/Logical relation, and new subtype labels
+    console.log('  11.3: mapSubtypeToType mapping accuracy for PYQ/library & new subtypes...');
+    assert.strictEqual(mapSubtypeToType('Negative / EXCEPT detail'), 'Detail & Logic');
+    assert.strictEqual(mapSubtypeToType('According to the passage (EXCEPT)'), 'Detail & Logic');
+    assert.strictEqual(mapSubtypeToType('Negative / EXCEPT inference'), 'Inference');
+    assert.strictEqual(mapSubtypeToType('Cannot be inferred (EXCEPT)'), 'Inference');
+    assert.strictEqual(mapSubtypeToType('Relational function / connecting ideas'), 'Paragraph Function');
+    assert.strictEqual(mapSubtypeToType('Logical relation between claims or parts'), 'Paragraph Function');
+    assert.strictEqual(mapSubtypeToType('Negative function of an example or mention'), 'Paragraph Function');
+    assert.strictEqual(mapSubtypeToType('Best summary of the passage'), 'Main Idea');
+    assert.strictEqual(mapSubtypeToType('Challenge to a cited view or hypothesis'), 'Strengthen / Weaken');
+    testPass('11.3: mapSubtypeToType verified across PYQ, library, and new subtype strings');
+
+    // 11.4: Well-formed mock questions for all 4 new subtypes pass Phase 3; non-verbatim quotes fail ungrounded_stem_quote
+    console.log('  11.4: New subtypes pass Phase 3 when well-formed and fail ungrounded_stem_quote on fake quotes...');
+    const p3Analysis114 = {
+      genre: 'argumentative',
+      thesis: 'Networked platform architecture undermines reflective judgment.',
+      stance: 'Critical and analytical',
+      keyClaims: ['Volume of stimuli degrades cognitive evaluation'],
+      contextWords: []
+    };
+    const makeOptionSet = (correctLetter: 'A' | 'B' | 'C' | 'D', seedPrefix: string) =>
+      (['A', 'B', 'C', 'D'] as const).map((l) => ({
+        letter: l,
+        text: `${seedPrefix} analytical statement differentiating institutional incentives from individual user preference number ${l}.`,
+        explanation:
+          l === correctLetter
+            ? 'Captures the central argument and logical evidence structure established in the passage.'
+            : 'Distorts the scope or causal mechanism actually supported by the text.',
+        flawTag: l === correctLetter ? 'none' : l === 'B' ? 'scope' : 'distortion',
+        tempting: l === correctLetter ? '' : 'Echoes familiar vocabulary from the opening paragraph under time pressure.'
+      }));
+
+    const newSubtypeMocks = [
+      {
+        id: 'q1',
+        subtypeId: 'summary',
+        stem: 'Which one of the following best summarises the passage and its overarching line of reasoning?',
+        correctLetter: 'A' as const,
+        evidence: 'expanding the sheer volume of stimuli frequently degrades the cognitive conditions required to evaluate it',
+        options: makeOptionSet('A', 'Summary perspective')
+      },
+      {
+        id: 'q2',
+        subtypeId: 'counter_evidence',
+        stem: 'Which of the following, if true, would most seriously undermine the defenders\' explanation regarding algorithmic feeds?',
+        correctLetter: 'B' as const,
+        evidence: 'conflates instinctive impulse with reflective preference',
+        options: makeOptionSet('B', 'Counter evidence')
+      },
+      {
+        id: 'q3',
+        subtypeId: 'idea_relation',
+        stem: 'How does the claim about "commercial architecture of attention extraction" relate to the opening discussion of "reassuringly linear premise"?',
+        correctLetter: 'C' as const,
+        evidence: 'it follows from the commercial architecture of attention extraction itself',
+        options: makeOptionSet('C', 'Logical link')
+      },
+      {
+        id: 'q4',
+        subtypeId: 'negative_example_role',
+        stem: 'The author mentions "organizing faith" primarily in order to do all of the following EXCEPT:',
+        correctLetter: 'D' as const,
+        evidence: 'functioned less as an empirical finding than as an organizing faith',
+        options: makeOptionSet('D', 'Rhetorical mention')
+      }
+    ];
+
+    const p3Pass114 = performPhase3Checks(newSubtypeMocks, p3Analysis114, SAMPLE_PASSAGE, 'CAT', undefined, true, false);
+    assert.strictEqual(p3Pass114.needsRepair.length, 0, `Well-formed new subtypes should pass Phase 3 cleanly, got: ${p3Pass114.diagnostics.join(' | ')}`);
+    assert.strictEqual(p3Pass114.validQuestions.length, 4);
+    assert.strictEqual(p3Pass114.validQuestions[0].type, 'Main Idea');
+    assert.strictEqual(p3Pass114.validQuestions[1].type, 'Strengthen / Weaken');
+    assert.strictEqual(p3Pass114.validQuestions[2].type, 'Paragraph Function');
+    assert.strictEqual(p3Pass114.validQuestions[3].type, 'Paragraph Function');
+
+    const badQuoteMock = [
+      {
+        ...newSubtypeMocks[2],
+        id: 'q_bad_quote',
+        stem: 'How does the phrase "completely invented phantom slogan" relate to the conclusion?'
+      }
+    ];
+    const p3Fail114 = performPhase3Checks(badQuoteMock, p3Analysis114, SAMPLE_PASSAGE, 'CAT', undefined, true, false);
+    assert.strictEqual(p3Fail114.needsRepair.length, 1, 'Non-verbatim quote in new subtype stem must require repair');
+    assert.strictEqual(p3Fail114.needsRepair[0].issueCode, 'ungrounded_stem_quote');
+    testPass('11.4: All 4 new subtypes pass Phase 3 cleanly when well-formed and reject fake stem quotes');
+
+    // 11.5: Pre-submit diagnostics modal & copy text hide archetype and subtype names/labels (incl. 4 new); post-submit shows them
+    console.log('  11.5: Pre-submit vs post-submit diagnostics hide/show archetypes and all subtype names/labels...');
+    const phase1DiagTest: any = {
+      ...sampleTestObj,
+      generation_diagnostics: {
+        ...sampleTestObj.generation_diagnostics,
+        summary: 'Generated Main Idea (Best summary of the passage) and negative_example_role safely.',
+        whereItWentWrong: [
+          {
+            stage: 'groq_review',
+            questionId: 'q3',
+            code: 'key_mismatch',
+            reason: 'Logical relation between claims or parts (idea_relation) disagreed Option B vs D',
+            outcome: 'Replaced via counter_evidence (Challenge to a cited view or hypothesis)'
+          }
+        ],
+        questionDetails: newSubtypeMocks.map((q, idx) => ({
+          id: q.id,
+          finalNumber: idx + 1,
+          subtypeId: q.subtypeId,
+          questionType: SUBTYPE_BY_ID.get(q.subtypeId)!.archetype,
+          status: 'reviewed',
+          passedOn: 'initial',
+          issues: [],
+          intendedLetter: q.correctLetter,
+          reviewerChosenLetter: q.correctLetter,
+          evidenceQuote: q.evidence,
+          reviewerQuote: q.evidence
+        }))
+      }
+    };
+
+    const preCopy115 = formatDiagnosticsCopyText(phase1DiagTest, false, [SECRET_GEMINI_KEY, SECRET_GROQ_KEY]);
+    for (const id of newSubtypeIds) {
+      const lbl = SUBTYPE_BY_ID.get(id)!.label;
+      const arch = SUBTYPE_BY_ID.get(id)!.archetype;
+      assert.strictEqual(preCopy115.includes(lbl), false, `Pre-submit copy must hide label "${lbl}"`);
+      assert.strictEqual(preCopy115.includes(arch), false, `Pre-submit copy must hide archetype "${arch}"`);
+      if (id.includes('_')) {
+        assert.strictEqual(preCopy115.includes(id), false, `Pre-submit copy must hide subtypeId "${id}"`);
+      }
+    }
+    assert.strictEqual(preCopy115.includes('subtypeId: summary'), false);
+
+    // Check PlayerPage.tsx modal gating uses sanitize(...) and only renders qd.questionType when submitted === true
+    const currentDir115 = path.dirname(fileURLToPath(import.meta.url));
+    const playerSrc115 = fs.readFileSync(path.join(currentDir115, '..', 'src', 'pages', 'PlayerPage.tsx'), 'utf8');
+    assert.ok(playerSrc115.includes('{submitted && qd.questionType ?'), 'PlayerPage diagnostics modal must gate qd.questionType on submitted');
+    assert.strictEqual(
+      sanitizeDiagnosticsText('summary Best summary of the passage negative_example_role Logical relation between claims or parts Challenge to a cited view or hypothesis', false).includes('Best summary'),
+      false,
+      'sanitizeDiagnosticsText pre-submit must mask new multi-word subtype labels'
+    );
+
+    const postCopy115 = formatDiagnosticsCopyText(phase1DiagTest, true, [SECRET_GEMINI_KEY, SECRET_GROQ_KEY]);
+    for (const id of newSubtypeIds) {
+      const lbl = SUBTYPE_BY_ID.get(id)!.label;
+      const arch = SUBTYPE_BY_ID.get(id)!.archetype;
+      assert.ok(postCopy115.includes(`[${arch} — ${lbl}]`), `Post-submit copy must reveal "[${arch} — ${lbl}]"`);
+    }
+    testPass('11.5: Pre-submit vs post-submit diagnostics spoiler checks verified for all archetypes and new subtypes');
+
+    // =========================================================================
+    // SECTION 12: TWO-RUN AUDIT FIXES (APOSTROPHES, SHUFFLED REVIEW PICK, EMPTY_OPTION, REPAIR CAP, SUMMARY)
+    // =========================================================================
+    console.log('\n--- 12. TWO-RUN AUDIT FIXES (APOSTROPHES, MAPPED PICK, EMPTY_OPTION, REPAIR CAP, SUMMARY) ---');
+
+    // 12.1: Apostrophes vs real single/double straight/curly quotes
+    console.log('  12.1: Apostrophes inside words/possessives ignored; true straight/curly quotes extracted and verified...');
+    assert.deepStrictEqual(
+      extractQuotedPhrases("How does the organism's energy consumption in the brain's cortex relate to the authors' data when they don't agree?"),
+      [],
+      'Internal apostrophes and plural possessives must not be extracted as quoted phrases'
+    );
+    assert.deepStrictEqual(
+      extractQuotedPhrases("In context, what does 'organizing faith' mean when readers don't agree?"),
+      ['organizing faith'],
+      'Real single-quoted phrase must be extracted even with contraction in same stem'
+    );
+    assert.deepStrictEqual(
+      extractQuotedPhrases("How does ‘organizing faith’ compare with “linear premise” in the text?"),
+      ['organizing faith', 'linear premise'],
+      'Curly single and double quotes must both be extracted'
+    );
+
+    const p3Analysis121 = {
+      genre: 'argumentative',
+      thesis: 'Networked architecture shapes evaluation.',
+      stance: 'Critical',
+      keyClaims: ['Organizing faith'],
+      contextWords: []
+    };
+    const safeOpts121 = (corr: 'A' | 'B' | 'C' | 'D') =>
+      (['A', 'B', 'C', 'D'] as const).map((l, i) => ({
+        letter: l,
+        text: `Distinct analytic choice ${i + 1} contrasting commercial architecture and reflective judgment.`,
+        explanation: `Clarifies why statement ${i + 1} is ${l === corr ? 'supported' : 'unsupported'} by the text.`,
+        flawTag: l === corr ? 'none' : 'scope',
+        tempting: l === corr ? '' : 'Draws loosely on the opening claim under time pressure.'
+      }));
+
+    const apostrophePass = performPhase3Checks(
+      [
+        {
+          id: 'q1',
+          subtypeId: 'idea_relation',
+          stem: "How does the platform's commercial model relate to the defenders' claim when users don't deliberate?",
+          correctLetter: 'A',
+          evidence: 'commercial architecture of attention extraction',
+          options: safeOpts121('A')
+        },
+        {
+          id: 'q2',
+          subtypeId: 'phrase_meaning',
+          stem: "In the passage, the phrase 'organizing faith' is used to suggest:",
+          correctLetter: 'B',
+          evidence: 'functioned less as an empirical finding than as an organizing faith',
+          options: safeOpts121('B')
+        },
+        {
+          id: 'q3',
+          subtypeId: 'phrase_meaning',
+          stem: 'In context, the curly phrase ‘linear premise’ and “reflective preference” suggest:',
+          correctLetter: 'C',
+          evidence: 'Discussions of modern digital technology routinely begin from a reassuringly linear premise',
+          options: safeOpts121('C')
+        }
+      ],
+      p3Analysis121,
+      SAMPLE_PASSAGE,
+      'CAT',
+      undefined,
+      true,
+      false
+    );
+    assert.strictEqual(apostrophePass.needsRepair.length, 0, `Apostrophe & verbatim single/curly quotes should pass cleanly: ${apostrophePass.diagnostics.join(' | ')}`);
+
+    const nonVerbatimSingleFail = performPhase3Checks(
+      [
+        {
+          id: 'q_fake_sq',
+          subtypeId: 'phrase_meaning',
+          stem: "In the passage, the phrase 'fabricated phantom quote' suggests:",
+          correctLetter: 'A',
+          evidence: 'expanding access to networked information',
+          options: safeOpts121('A')
+        }
+      ],
+      p3Analysis121,
+      SAMPLE_PASSAGE,
+      'CAT',
+      undefined,
+      true,
+      false
+    );
+    assert.strictEqual(nonVerbatimSingleFail.needsRepair.length, 1);
+    assert.strictEqual(nonVerbatimSingleFail.needsRepair[0].issueCode, 'ungrounded_stem_quote');
+    testPass('12.1: Apostrophes ignored while real single/double straight/curly quotes are extracted & verified');
+
+    // 12.2: Reviewer pick display maps through shuffle over 500 seeds (key === mapped reviewer pick for all passed)
+    console.log('  12.2: Mapped reviewer pick equals key letter after shuffle across 500 seeds...');
+    const prevRng122 = Math.random;
+    let seedState122 = runSeed ^ 12202;
+    Math.random = () => {
+      seedState122 = (seedState122 + 0x6d2b79f5) | 0;
+      let t = Math.imul(seedState122 ^ (seedState122 >>> 15), 1 | seedState122);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const origCryptoGet122 = globalThis.crypto?.getRandomValues;
+    if (globalThis.crypto) {
+      globalThis.crypto.getRandomValues = ((arr: Uint32Array) => {
+        for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 0x100000000);
+        return arr;
+      }) as any;
+    }
+    try {
+      globalThis.fetch = async (url: any, init: any) => {
+        const u = String(url);
+        if (u.includes('api.groq.com')) {
+          return new Response(makeMockGroqResponse(allPassReviews), { status: 200 });
+        }
+        return new Response(makeMockGeminiApiResponse(makeMockAiQuestions()), { status: 200 });
+      };
+      for (let i = 0; i < 500; i++) {
+        const res = await generateRcQuestions({
+          paragraphs: SAMPLE_PASSAGE,
+          examType: 'CAT',
+          engine: 'gemini',
+          geminiKey: SECRET_GEMINI_KEY,
+          groqKey: SECRET_GROQ_KEY,
+          useGroq: true,
+          doubleCheck: true
+        });
+        assert.strictEqual(res.questions.length, 4);
+        const qds = (res.diagnostics?.questionDetails || []).filter((d) => d.finalNumber);
+        assert.strictEqual(qds.length, 4);
+        for (const qd of qds) {
+          assert.strictEqual(
+            qd.intendedLetter,
+            qd.reviewerChosenLetter,
+            `Seed run ${i} Q${qd.finalNumber} had key=${qd.intendedLetter} !== reviewerPick=${qd.reviewerChosenLetter}`
+          );
+        }
+      }
+    } finally {
+      Math.random = prevRng122;
+      if (globalThis.crypto && origCryptoGet122) {
+        globalThis.crypto.getRandomValues = origCryptoGet122;
+      }
+    }
+    testPass('12.2: Across 500 seeds, post-shuffle intendedLetter === mapped reviewerChosenLetter for every passed question');
+
+    // 12.3 & 12.4 & 12.5: All-6 empty_option failure -> repairs ONLY 4 (q1..q4 before q5..q6), detailed post-submit only, separate summary counts
+    console.log('  12.3-12.5: 6/6 empty_option -> repairs 4 planned slots, records structural count & post-submit detail, separates re-review count...');
+    resetGroqSessionFailed();
+    let repairBatchIdsSeen123: string[] = [];
+    let regenCalled123 = false;
+    globalThis.fetch = async (url: any, init: any) => {
+      const u = String(url);
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (u.includes('api.groq.com')) {
+        const passForBatch = repairBatchIdsSeen123.map((id, idx) => ({
+          id,
+          chosenLetter: (['B', 'A', 'C', 'D'] as const)[idx % 4],
+          defensibleLetters: [(['B', 'A', 'C', 'D'] as const)[idx % 4]],
+          problem: 'none' as const,
+          supportingSentence: GROUNDED_SENTENCE,
+          obviouslyWrongLetters: [],
+          note: 'Clear unique support'
+        }));
+        return new Response(makeMockGroqResponse(passForBatch), { status: 200 });
+      }
+      if (bodyStr.includes('THE FOLLOWING QUESTIONS FAILED VERIFICATION')) {
+        repairBatchIdsSeen123 = [...bodyStr.matchAll(/QUESTION \d+ \[id: (q\d+),/g)].map((m) => m[1]);
+        const repairedQs = makeMockAiQuestions().slice(0, repairBatchIdsSeen123.length).map((q, idx) => ({
+          ...q,
+          id: repairBatchIdsSeen123[idx]
+        }));
+        return new Response(makeMockGeminiApiResponse(repairedQs), { status: 200 });
+      }
+      if (bodyStr.includes('TASK: Generate')) {
+        regenCalled123 = true;
+        return new Response(makeMockGeminiApiResponse([]), { status: 200 });
+      }
+      // Initial Gemini generation: all 6 have empty_option (q1..q4 missing explanation on correctLetter; q5, q6 missing wording on wrong option)
+      const allSixBad = makeMockAiQuestions(undefined, undefined, true).map((q, idx) => ({
+        ...q,
+        options: q.options.map((o: any) => {
+          if (idx < 4 && o.letter === q.correctLetter) return { ...o, explanation: '' };
+          if (idx >= 4 && o.letter === 'A') return { ...o, text: '' };
+          return o;
+        })
+      }));
+      return new Response(makeMockGeminiApiResponse(allSixBad), { status: 200 });
+    };
+
+    const res123 = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.strictEqual(res123.questions.length, 4, 'Final set must contain 4 questions');
+    assert.deepStrictEqual(
+      repairBatchIdsSeen123,
+      ['q1', 'q2', 'q3', 'q4'],
+      `Must repair ONLY the 4 needed planned slots (q1..q4), got ${repairBatchIdsSeen123.join(',')}`
+    );
+    assert.strictEqual(regenCalled123, false, 'Must not trigger targeted regeneration when round 1 supplies 4');
+    assert.strictEqual(res123.diagnostics?.structuralFailureCount, 6, 'Must record all 6 initial structural failures');
+    assert.strictEqual(res123.diagnostics?.structuralFailureStages?.initial, 6);
+    assert.strictEqual(res123.diagnostics?.structuralFailureStages?.repairRound1, 0);
+    assert.strictEqual(res123.diagnostics?.reviewerProof?.initialQuestionsReviewed, 0);
+    assert.strictEqual(res123.diagnostics?.reviewerProof?.reReviewQuestionsReviewed, 4);
+    assert.ok(res123.diagnostics?.summary?.includes('reviewed 0 candidates (+ 4 re-reviews)'), `Summary must separate candidates and re-reviews, got: ${res123.diagnostics?.summary}`);
+
+    const testObj123: any = {
+      id: 'empty-opt-diag-test',
+      title: 'Test',
+      topic: 'Tech',
+      source_label: 'Custom',
+      category: 'custom',
+      exam_type: 'CAT',
+      difficulty: 'Challenging',
+      word_count: 100,
+      target_seconds: 360,
+      passage_paragraphs: SAMPLE_PASSAGE,
+      questions: res123.questions,
+      generation_source: res123.source,
+      generation_diagnostics: res123.diagnostics,
+      verification_info: res123.verification_info
+    };
+    const preEmptyCopy = formatDiagnosticsCopyText(testObj123, false, [SECRET_GEMINI_KEY, SECRET_GROQ_KEY]);
+    assert.ok(preEmptyCopy.includes('Initial Structural Failures: 6'));
+    assert.ok(preEmptyCopy.includes('An option was incomplete (empty_option)'));
+    assert.strictEqual(preEmptyCopy.includes('missing explanation'), false, 'Pre-submit copy must hide which field failed');
+    assert.strictEqual(preEmptyCopy.includes('correct option'), false, 'Pre-submit copy must hide whether option was correct');
+    assert.strictEqual(preEmptyCopy.includes('Questions Reviewed: 0 (+ 4 re-reviews)'), true);
+
+    const postEmptyCopy = formatDiagnosticsCopyText(testObj123, true, [SECRET_GEMINI_KEY, SECRET_GROQ_KEY]);
+    assert.ok(postEmptyCopy.includes('missing explanation (correct option)'), 'Post-submit copy must show option, field & role for repaired slots');
+    assert.ok(postEmptyCopy.includes('missing wording (wrong option)'), 'Post-submit copy must show option, field & role for dropped spares');
+    testPass('12.3-12.5: 6/6 empty_option repairs 4 planned slots, tracks structural failures, masks pre-submit & reveals post-submit, and separates review counts');
+
+    // =========================================================================
+    // SECTION 13: APPROVED PART C CHANGES + SPARE/ROUND-2 RECOVERY VERIFICATION
+    // =========================================================================
+    console.log('\n--- 13. PART C CHANGES (PROMPT NON-EMPTY EXPLANATION, ORDINALS, DUPLICATE_SUBTYPE, RECOVERY) ---');
+
+    // 13.1: C.1 rcPrompt non-empty text/explanation for EVERY option (including key); only tempting is "" for key
+    console.log('  13.1: C.1 rcPrompt explicitly requires non-empty explanation on all options including correct key...');
+    const prompt131 = buildUserPrompt({
+      examType: 'CAT',
+      difficulty: 'Challenging',
+      passage: SAMPLE_PASSAGE.join('\n\n')
+    });
+    assert.ok(
+      prompt131.includes('NON-EMPTY on EVERY option, including the correct option'),
+      'buildUserPrompt must emphasize non-empty explanation on correct option too'
+    );
+    assert.ok(
+      prompt131.includes('Only \'tempting\' is "" for the correct option'),
+      'buildUserPrompt must clarify only tempting is empty on correct option'
+    );
+    const regenPrompt131 = buildTargetedRegenPrompt({
+      examType: 'CAT',
+      difficulty: 'Challenging',
+      passage: SAMPLE_PASSAGE.join('\n\n'),
+      missingCount: 1,
+      neededSubtypes: [SUBTYPE_BY_ID.get('summary')!],
+      avoidStems: [],
+      avoidSubtypeIds: []
+    });
+    assert.ok(
+      regenPrompt131.includes("non-empty 'text' and non-empty 'explanation' for EVERY option"),
+      'buildTargetedRegenPrompt must require non-empty explanation for every option'
+    );
+    const expDesc131 = GENERATION_JSON_SCHEMA.properties.questions.items.properties.options.items.properties.explanation.description || '';
+    assert.ok(expDesc131.includes('EVERY option including the correct option'), 'Schema explanation description must state EVERY option including the correct option');
+    testPass('13.1: C.1 rcPrompt and JSON schema clarifications verified');
+
+    // 13.2: C.3 Ordinal paragraph references fail with quote-first-words feedback; "last/final paragraph" stays allowed
+    console.log('  13.2: C.3 ordinal/numeric paragraph refs rejected with first-words guidance; last/final paragraph allowed...');
+    const opts132 = makeMockAiQuestions()[0].options;
+    const p3Analysis132 = { genre: 'argumentative', thesis: 't', stance: 's', keyClaims: ['k'], contextWords: [] };
+    for (const badStem of [
+      'The fourth paragraph primarily serves to:',
+      'What role does the second paragraph play?',
+      'In paragraph 4, what does the author imply?',
+      'What is the purpose of the 3rd paragraph?'
+    ]) {
+      const rBad = performPhase3Checks(
+        [{ id: 'q1', subtypeId: 'para_function', stem: badStem, correctLetter: 'B', evidence: 'expanding access to networked information', options: opts132 }],
+        p3Analysis132,
+        SAMPLE_PASSAGE,
+        'CAT',
+        undefined,
+        true,
+        false
+      );
+      assert.strictEqual(rBad.needsRepair.length, 1, `Ordinal/numeric stem must fail: ${badStem}`);
+      assert.strictEqual(rBad.needsRepair[0].issueCode, 'stem_unclear');
+      assert.ok(
+        /quote the first words of the paragraph/i.test(rBad.needsRepair[0].reason),
+        `Repair feedback must instruct quoting first words of paragraph, got: ${rBad.needsRepair[0].reason}`
+      );
+    }
+    for (const okStem of [
+      'Why does the author introduce that counter-argument in the last paragraph?',
+      'Why does the author cite defenders of engagement-driven ranking in the final paragraph?'
+    ]) {
+      const rOk = performPhase3Checks(
+        [{ id: 'q1', subtypeId: 'example_role', stem: okStem, correctLetter: 'B', evidence: 'expanding access to networked information', options: opts132 }],
+        p3Analysis132,
+        SAMPLE_PASSAGE,
+        'CAT',
+        undefined,
+        true,
+        false
+      );
+      assert.strictEqual(rOk.needsRepair.length, 0, `Unambiguous last/final paragraph stem should pass: ${okStem}`);
+    }
+    testPass('13.2: C.3 ordinal/numeric paragraph checks and repair feedback verified (last/final allowed)');
+
+    // 13.3: C.4 duplicate_subtype computed ONLY on final selected questions; dropped/unselected cleared
+    console.log('  13.3: C.4 duplicate_subtype strictly tracks final selected questions without stale dropped flags...');
+    resetGroqSessionFailed();
+    // Mock 6 candidates where q1 (can_be_inferred) fails review and drops, while spare q5 (can_be_inferred) & q2..q4 are distinct
+    globalThis.fetch = async (url: any, init: any) => {
+      const u = String(url);
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (u.includes('api.groq.com')) {
+        const reviews = [
+          { id: 'q1', chosenLetter: 'A', defensibleLetters: ['A', 'B'], problem: 'ambiguous' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'Mismatch q1' },
+          { id: 'q2', chosenLetter: 'A', defensibleLetters: ['A'], problem: 'none' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'OK' },
+          { id: 'q3', chosenLetter: 'C', defensibleLetters: ['C'], problem: 'none' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'OK' },
+          { id: 'q4', chosenLetter: 'D', defensibleLetters: ['D'], problem: 'none' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'OK' },
+          { id: 'q5', chosenLetter: 'B', defensibleLetters: ['B'], problem: 'none' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'OK' },
+          { id: 'q6', chosenLetter: 'C', defensibleLetters: ['C'], problem: 'none' as const, supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'OK' }
+        ];
+        return new Response(makeMockGroqResponse(reviews), { status: 200 });
+      }
+      if (bodyStr.includes('THE FOLLOWING QUESTIONS FAILED VERIFICATION')) {
+        return new Response(makeMockGeminiApiResponse([]), { status: 200 });
+      }
+      const sixWithDupWithDropped = [
+        { ...makeMockAiQuestions()[0], id: 'q1', subtypeId: 'can_be_inferred', stem: 'First inference stem that will fail review?' },
+        { ...makeMockAiQuestions()[1], id: 'q2', subtypeId: 'summary', stem: 'Summary stem distinct from all others?' },
+        { ...makeMockAiQuestions()[2], id: 'q3', subtypeId: 'para_function', stem: 'The paragraph that begins "What the linear view obscures" primarily serves to:' },
+        { ...makeMockAiQuestions()[3], id: 'q4', subtypeId: 'attitude', stem: 'Author tone toward linear view?' },
+        { ...makeMockAiQuestions(undefined, undefined, true)[4], id: 'q5', subtypeId: 'can_be_inferred', stem: 'Surviving spare inference question with distinct stem?' },
+        { ...makeMockAiQuestions(undefined, undefined, true)[5], id: 'q6', subtypeId: 'author_agrees', stem: 'Extra spare author agrees question?' }
+      ];
+      return new Response(makeMockGeminiApiResponse(sixWithDupWithDropped), { status: 200 });
+    };
+    const res133 = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.strictEqual(res133.questions.length, 4);
+    assert.strictEqual(
+      res133.diagnostics?.flags?.includes('duplicate_subtype'),
+      false,
+      'Must NOT flag duplicate_subtype when dropped q1 shared subtype with kept q5'
+    );
+    for (const qd of res133.diagnostics?.questionDetails || []) {
+      assert.strictEqual(
+        qd.issues.some((i) => i.code === 'duplicate_subtype'),
+        false,
+        `Question ${qd.id} must not carry stale duplicate_subtype issue`
+      );
+    }
+
+    // Also verify when two *selected* final questions truly share a subtypeId, duplicate_subtype IS flagged on selected only
+    globalThis.fetch = async (url: any) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return new Response(makeMockGroqResponse(allPassReviews), { status: 200 });
+      }
+      const dupSelected = [
+        { ...makeMockAiQuestions()[0], id: 'q1', subtypeId: 'can_be_inferred' },
+        { ...makeMockAiQuestions()[1], id: 'q2', subtypeId: 'can_be_inferred' },
+        { ...makeMockAiQuestions()[2], id: 'q3', subtypeId: 'para_function' },
+        { ...makeMockAiQuestions()[3], id: 'q4', subtypeId: 'attitude' }
+      ];
+      return new Response(makeMockGeminiApiResponse(dupSelected), { status: 200 });
+    };
+    const res133Dup = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.strictEqual(res133Dup.diagnostics?.flags?.includes('duplicate_subtype'), true, 'True duplicate in selected set must flag duplicate_subtype');
+    testPass('13.3: C.4 duplicate_subtype reflects only final selected questions and strips stale dropped flags');
+
+    // 13.4: Recovery test: 6/6 fail structure -> Round 1 repairs 4 -> 1 of 4 fails re-review -> Round 2 (with deferred spares + failed q) delivers 4
+    console.log('  13.4: 6/6 fail -> Round 1 repairs 4 -> 1 fails re-review -> Round 2 recovers using spare/round 2 to final 4...');
+    resetGroqSessionFailed();
+    let repairCall134 = 0;
+    let round1Batch134: string[] = [];
+    let round2Batch134: string[] = [];
+    globalThis.fetch = async (url: any, init: any) => {
+      const u = String(url);
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (u.includes('api.groq.com')) {
+        // First re-review (4 items): q1..q3 pass; q4 fails key_mismatch
+        // Second re-review (Round 2 repaired batch): all pass!
+        const matches = [...bodyStr.matchAll(/QUESTION\s+\d+\s+\[id:\s*(q\d+)\]/gi)].map((m) => m[1]);
+        const targetIds = matches.length > 0 ? matches : ['q1', 'q2', 'q3', 'q4', 'q5', 'q6'];
+        const reviews = targetIds.map((id) => {
+          if (repairCall134 === 1 && id === 'q4') {
+            return {
+              id,
+              chosenLetter: 'A' as const,
+              defensibleLetters: ['A' as const],
+              problem: 'none' as const,
+              supportingSentence: GROUNDED_SENTENCE,
+              obviouslyWrongLetters: [],
+              note: 'Mismatch on q4 in round 1 re-review'
+            };
+          }
+          const idxMap: Record<string, 'B' | 'A' | 'C' | 'D'> = { q1: 'B', q2: 'A', q3: 'C', q4: 'D', q5: 'B', q6: 'C' };
+          const ans = idxMap[id] || 'B';
+          return {
+            id,
+            chosenLetter: ans,
+            defensibleLetters: [ans],
+            problem: 'none' as const,
+            supportingSentence: GROUNDED_SENTENCE,
+            obviouslyWrongLetters: [],
+            note: 'Verified pass'
+          };
+        });
+        return new Response(makeMockGroqResponse(reviews), { status: 200 });
+      }
+      if (bodyStr.includes('THE FOLLOWING QUESTIONS FAILED VERIFICATION')) {
+        repairCall134++;
+        const batchIds = [...bodyStr.matchAll(/QUESTION \d+ \[id: (q\d+),/g)].map((m) => m[1]);
+        if (repairCall134 === 1) round1Batch134 = batchIds;
+        else round2Batch134 = batchIds;
+        const pool6 = makeMockAiQuestions(undefined, undefined, true);
+        const fixed = batchIds.map((id) => {
+          const orig = pool6.find((x) => x.id === id) || pool6[0];
+          return { ...orig, id };
+        });
+        return new Response(makeMockGeminiApiResponse(fixed), { status: 200 });
+      }
+      // Initial: all 6 fail with empty_option
+      const allSixBad = makeMockAiQuestions(undefined, undefined, true).map((q) => ({
+        ...q,
+        options: q.options.map((o: any) => (o.letter === q.correctLetter ? { ...o, explanation: '' } : o))
+      }));
+      return new Response(makeMockGeminiApiResponse(allSixBad), { status: 200 });
+    };
+    const res134 = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.deepStrictEqual(round1Batch134, ['q1', 'q2', 'q3', 'q4'], 'Round 1 must repair only 4 planned slots');
+    assert.ok(round2Batch134.includes('q5') && round2Batch134.includes('q4'), `Round 2 must receive deferred spares and failed q4 (got ${round2Batch134.join(',')})`);
+    assert.strictEqual(res134.questions.length, 4, 'Final set must still contain 4 questions');
+    assert.strictEqual(res134.questions.every((q) => q.id && q.options.length === 4), true);
+    assert.strictEqual(res134.diagnostics?.assemblyMode, 'ai_reviewed', 'All 4 final questions must be AI-reviewed');
+    testPass('13.4: When 1 of 4 Round-1 repaired questions fails re-review, Round 2 recovers cleanly via spares/re-repair to 4');
+
+    // =========================================================================
+    // SECTION 14: PHASE 2 (RIGOR LEVEL, QUESTION STEM FOCUS, B5 MASKING)
+    // =========================================================================
+    console.log('\n--- 14. PHASE 2 (RIGOR LEVEL, STEM FOCUS, BRUTAL SELECTION, B5 MASKING) ---');
+
+    const baselineDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../scratch');
+    const makeBaselineSeededRng = (seedVal: number): (() => number) => {
+      let a = seedVal >>> 0;
+      return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    // 14.1 Defaults unchanged vs Part A baselines
+    console.log('  14.1: Defaults unchanged across 200 CAT+GMAT seeds, prompts, reviewer, and 9 rule combos...');
+    const plansBaselinePath = path.join(baselineDir, 'baseline_plans.json');
+    const promptsBaselinePath = path.join(baselineDir, 'baseline_prompts.json');
+    const rulesBaselinePath = path.join(baselineDir, 'baseline_rules.json');
+    assert.ok(fs.existsSync(plansBaselinePath), 'scratch/baseline_plans.json must exist');
+    assert.ok(fs.existsSync(promptsBaselinePath), 'scratch/baseline_prompts.json must exist');
+    assert.ok(fs.existsSync(rulesBaselinePath), 'scratch/baseline_rules.json must exist');
+
+    const savedPlans = JSON.parse(fs.readFileSync(plansBaselinePath, 'utf8'));
+    for (let s = 1; s <= 200; s++) {
+      const cPlan = planQuestions('CAT', 'Challenging', makeBaselineSeededRng(s * 7919 + 17), 'Balanced Exam Mix');
+      const gPlan = planQuestions('GMAT', 'Challenging', makeBaselineSeededRng(s * 7919 + 17), 'Balanced Exam Mix');
+      const curCat = {
+        seed: s,
+        signature: cPlan.signature,
+        forced: Boolean(cPlan.forced),
+        slots: cPlan.slots.map((sl) => ({
+          slotIndex: sl.slotIndex,
+          primary: sl.primary.id,
+          backups: [sl.backups[0].id, sl.backups[1].id],
+          operation: sl.operation,
+          multiParagraph: Boolean(sl.multiParagraph),
+          deep: Boolean(sl.deep)
+        }))
+      };
+      const curGmat = {
+        seed: s,
+        signature: gPlan.signature,
+        forced: Boolean(gPlan.forced),
+        slots: gPlan.slots.map((sl) => ({
+          slotIndex: sl.slotIndex,
+          primary: sl.primary.id,
+          backups: [sl.backups[0].id, sl.backups[1].id],
+          operation: sl.operation,
+          multiParagraph: Boolean(sl.multiParagraph),
+          deep: Boolean(sl.deep)
+        }))
+      };
+      assert.deepStrictEqual(curCat, savedPlans.catPlans[s - 1], `CAT default plan drifted at seed ${s}`);
+      assert.deepStrictEqual(curGmat, savedPlans.gmatPlans[s - 1], `GMAT default plan drifted at seed ${s}`);
+    }
+
+    const savedPrompts = JSON.parse(fs.readFileSync(promptsBaselinePath, 'utf8'));
+    const fixedGenPlan = planQuestions('CAT', 'Challenging', makeBaselineSeededRng(2026));
+    const currentGenPrompt = buildUserPrompt({
+      examType: 'CAT',
+      difficulty: 'Challenging',
+      passage: SAMPLE_PASSAGE.join('\n\n'),
+      plan: fixedGenPlan,
+      rng: makeBaselineSeededRng(2026)
+    });
+    const baseLines = String(savedPrompts.generationPrompt).split('\n');
+    const curLines = currentGenPrompt.split('\n');
+    const diffLineIndices = [];
+    for (let li = 0; li < Math.max(baseLines.length, curLines.length); li++) {
+      if (baseLines[li] !== curLines[li]) diffLineIndices.push(li);
+    }
+    assert.ok(baseLines.length === curLines.length && diffLineIndices.length === 1, 'Default generation prompt must differ from baseline ONLY in 1 line');
+    // Check that replacing DIFFICULTY: Challenging line with buildRigorPromptBlock('Challenging') in baseline gives exact match
+    const transformedBaselineGen = String(savedPrompts.generationPrompt).replace(
+      'DIFFICULTY: Challenging',
+      buildRigorPromptBlock('Challenging')
+    );
+    assert.strictEqual(currentGenPrompt, transformedBaselineGen, 'Default Challenging generation prompt must differ from baseline ONLY in replaced DIFFICULTY line');
+
+    // Verifier/Groq reviewer prompt must remain completely untouched by rigor/focus
+    const revPromptOut = buildCheckedReviewerPrompt(SAMPLE_PASSAGE.join('\n\n'), [
+      { id: 'q1', stem: 'What is the main point?', options: makeMockAiQuestions()[0].options.map((o: any) => ({ letter: o.letter, text: o.text })) }
+    ]);
+    assert.strictEqual(/RIGOR GUIDANCE|Main Idea & Structure|Inference & Implicit Logic/i.test(revPromptOut), false, 'Reviewer prompt must stay free of rigor/focus instructions');
+
+    const savedRules = JSON.parse(fs.readFileSync(rulesBaselinePath, 'utf8'));
+    const allRigors: DifficultyLevel[] = ['Standard', 'Challenging', 'Brutal'];
+    const allFocuses = ['Balanced Exam Mix', 'Inference & Implicit Logic', 'Main Idea & Structure'] as const;
+    const prevMathRandom141 = Math.random;
+    try {
+      for (const f of allFocuses) {
+        for (const d of allRigors) {
+          Math.random = makeBaselineSeededRng(55555);
+          const curRuleQs = buildExamQuestions({
+            paragraphs: SAMPLE_PASSAGE,
+            examType: 'CAT',
+            difficulty: d,
+            focusMode: f
+          });
+          assert.strictEqual(curRuleQs.length, (savedRules[`${d} | ${f}`] as any[]).length);
+          assert.strictEqual(
+            JSON.stringify(curRuleQs.map((q) => q.type).sort()),
+            JSON.stringify((savedRules[`${d} | ${f}`] as any[]).map((q) => q.type).sort()),
+            `Rule-based archetype set changed unexpectedly for ${d} | ${f}`
+          );
+        }
+      }
+    } finally {
+      Math.random = prevMathRandom141;
+    }
+    testPass('14.1: All 200 CAT+GMAT default plans, default gen prompt structure, reviewer prompt, and 9 rule combos match Part A baseline');
+
+    // 14.2 Planner focus quotas, 2000-seed invariants per focus, Brutal no-locate, Structure attitude <= 45%, GMAT 5 slots
+    console.log('  14.2: 2,000-seed focus/rigor planner invariants (0 forced, Brutal 0 locate, Structure attitude <= 45%, GMAT 5 slots)...');
+    for (const focus of allFocuses) {
+      for (const rigor of ['Challenging', 'Brutal'] as DifficultyLevel[]) {
+        let attitudePrimaryCount = 0;
+        const seedsPerMode = 2000;
+        for (let i = 1; i <= seedsPerMode; i++) {
+          const p = planQuestions('CAT', rigor, makeBaselineSeededRng(i * 1009 + 31), focus);
+          assert.strictEqual(p.slots.length, 4, 'CAT must have 4 slots');
+          assert.strictEqual(Boolean(p.forced), false, `CAT ${rigor} ${focus} must never use forced plan (seed ${i})`);
+          const v = verifyPlanConstraints(p, rigor, focus);
+          assert.strictEqual(v.valid, true, `CAT ${rigor} ${focus} invariant failed: ${v.reason}`);
+          const primaryItems = p.slots.map((s) => s.primary);
+          assert.strictEqual(meetsFocusQuota(primaryItems, 'CAT', focus), true, `Focus quota failed for CAT ${rigor} ${focus}`);
+
+          for (const sl of p.slots) {
+            if (sl.primary.id === 'attitude') attitudePrimaryCount++;
+            assert.strictEqual(isSubtypeAllowedForMode(sl.primary, 'CAT', rigor, focus), true);
+            for (const b of sl.backups) {
+              assert.strictEqual(isSubtypeAllowedForMode(b, 'CAT', rigor, focus), true);
+              if (rigor === 'Brutal') assert.notStrictEqual(b.operation, 'locate');
+            }
+            if (rigor === 'Brutal') assert.notStrictEqual(sl.operation, 'locate');
+          }
+          const spares = pickExtraCandidateSubtypes(p, 2, makeBaselineSeededRng(i * 331), focus);
+          for (const sp of spares) {
+            assert.strictEqual(isSubtypeAllowedForMode(sp, 'CAT', rigor, focus), true);
+            if (rigor === 'Brutal') assert.notStrictEqual(sp.operation, 'locate');
+          }
+        }
+        if (focus === 'Main Idea & Structure') {
+          const attitudeRate = attitudePrimaryCount / seedsPerMode;
+          assert.ok(attitudeRate <= 0.45, `Structure focus (${rigor}) attitude primary rate must be <= 45%, got ${(attitudeRate * 100).toFixed(2)}%`);
+        }
+      }
+      // GMAT across all 3 focuses + Brutal check
+      for (const rigor of allRigors) {
+        const gp = planQuestions('GMAT', rigor, makeBaselineSeededRng(4242), focus);
+        assert.strictEqual(gp.slots.length, 5, 'GMAT must always produce 5 slots');
+        assert.strictEqual(Boolean(gp.forced), false, `GMAT ${rigor} ${focus} must not force fallback`);
+        const gv = verifyPlanConstraints(gp, rigor, focus);
+        assert.strictEqual(gv.valid, true, `GMAT ${rigor} ${focus} failed verification: ${gv.reason}`);
+        if (rigor === 'Brutal') {
+          assert.strictEqual(gp.slots.some((s) => s.operation === 'locate'), false, 'GMAT Brutal must exclude locate');
+        }
+      }
+    }
+    testPass('14.2: 2,000-seed planner invariants pass (0 forced, Brutal 0 locate across primary/backup/spare, Structure attitude <= 45%, GMAT 5 slots)');
+
+    // 14.3 Rigor blocks in generation, repair, and targeted-regeneration prompts + Brutal regen no-locate
+    console.log('  14.3: Rigor blocks & priority rule in generation, repair, and targeted-regen prompts...');
+    const priorityPhrase = 'The assigned slot types always take priority. Rigor controls only how demanding each question is.';
+    for (const rigor of allRigors) {
+      const expectedBlock = buildRigorPromptBlock(rigor);
+      assert.ok(expectedBlock.includes(priorityPhrase), `Priority rule missing in ${rigor} block`);
+      assert.ok(expectedBlock.includes(`RIGOR LEVEL: ${rigor}`), `Header missing in ${rigor} block`);
+
+      const genP = buildUserPrompt({
+        examType: 'CAT',
+        difficulty: rigor,
+        focusMode: 'Main Idea & Structure',
+        passage: SAMPLE_PASSAGE.join('\n\n'),
+        plan: planQuestions('CAT', rigor, makeBaselineSeededRng(77), 'Main Idea & Structure')
+      });
+      assert.ok(genP.includes(expectedBlock), `Generation prompt missing rigor block for ${rigor}`);
+
+      const regP = buildTargetedRegenPrompt({
+        examType: 'CAT',
+        difficulty: rigor,
+        passage: SAMPLE_PASSAGE.join('\n\n'),
+        missingCount: 1,
+        neededSubtypes: [SUBTYPE_BY_ID.get('summary')!],
+        avoidStems: ['Avoid this stem'],
+        avoidSubtypeIds: ['central_idea']
+      });
+      assert.ok(regP.includes(expectedBlock), `Targeted regen prompt missing rigor block for ${rigor}`);
+    }
+
+    // Prove live repair prompt & targeted regen prompt inside generateRcQuestions include Brutal rigor block and exclude locate
+    resetGroqSessionFailed();
+    let capturedRepairBrutal = '';
+    let capturedRegenBrutal = '';
+    let genCount143 = 0;
+    globalThis.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      const bodyStr = init?.body ? String(init.body) : '';
+      let promptTxt = '';
+      try { promptTxt = JSON.parse(bodyStr)?.contents?.[0]?.parts?.[0]?.text || ''; } catch { }
+      if (urlStr.includes('api.groq.com')) {
+        const userMsg = JSON.parse(bodyStr)?.messages?.[1]?.content || '';
+        const qIds = [...userMsg.matchAll(/QUESTION \d+ \[id:\s*([^\]]+)\]/g)].map((m) => m[1]);
+        const reviews = qIds.map((id) => ({
+          id,
+          chosenLetter: 'A' as const,
+          defensibleLetters: ['A' as const],
+          problem: 'none' as const,
+          supportingSentence: GROUNDED_SENTENCE,
+          obviouslyWrongLetters: [],
+          note: 'pass'
+        }));
+        return new Response(makeMockGroqResponse(reviews), { status: 200 });
+      }
+      if (promptTxt.includes('THE FOLLOWING QUESTIONS FAILED VERIFICATION')) {
+        capturedRepairBrutal = promptTxt;
+        const fixIdMatch = promptTxt.match(/QUESTION 1 \[id: (q\d+)/);
+        const fixId = fixIdMatch?.[1] || 'q1';
+        const qClean = { ...makeMockAiQuestions(undefined, ['central_idea', 'can_be_inferred', 'para_function', 'counter_evidence'])[0], id: fixId, correctLetter: 'A' };
+        qClean.options = qClean.options.map((o: any, idx: number) => ({ ...o, tempting: idx === 0 ? '' : (o.tempting || 'Plausible reading trap') }));
+        return new Response(makeMockGeminiApiResponse([qClean]), { status: 200 });
+      }
+      if (promptTxt.includes('NEEDED REPLACEMENT SLOTS:')) {
+        capturedRegenBrutal = promptTxt;
+        const regenSubMatch = promptTxt.match(/Primary subtypeId:\s*"([^"]+)"/);
+        const rSubId = regenSubMatch?.[1] || 'summary';
+        const rq = {
+          ...makeMockAiQuestions(undefined, ['summary', 'can_be_inferred', 'para_function', 'counter_evidence'])[0],
+          id: 'q1_regen',
+          subtypeId: rSubId,
+          type: SUBTYPE_BY_ID.get(rSubId)?.archetype || 'Main Idea',
+          subtype: SUBTYPE_BY_ID.get(rSubId)?.label || 'Best summary of the passage',
+          correctLetter: 'A',
+          stem: 'Which summary captures the central claim regarding digital ranking architecture?'
+        };
+        rq.options = rq.options.map((o: any, idx: number) => ({ ...o, tempting: idx === 0 ? '' : (o.tempting || 'Plausible reading trap') }));
+        return new Response(makeMockGeminiApiResponse([rq]), { status: 200 });
+      }
+      genCount143++;
+      // Return only 3 valid + 1 unrepairable on initial, repair fixes 0 -> triggers targeted regen! Wait: make q1 fail structural so repair runs, AND only return 3 total initially so missingBeforeRegen = 1 after Round 2 or make repair return [] once and then succeed
+      if (genCount143 === 1) {
+        const four = makeMockAiQuestions(undefined, ['central_idea', 'can_be_inferred', 'para_function', 'counter_evidence']).map((q, idx) => ({
+          ...q,
+          correctLetter: 'A',
+          options: q.options.map((o: any, oi: number) => ({ ...o, tempting: oi === 0 ? '' : (o.tempting || 'Plausible reading trap') })),
+          // Make q1 fail structural check initially, and drop q4 entirely so only 3 enter -> triggers targeted regen after repair!
+          ...(idx === 0 ? { stem: 'In paragraph 2, what does the passage state?' } : {})
+        })).slice(0, 3);
+        return new Response(makeMockGeminiApiResponse(four), { status: 200 });
+      }
+      return new Response(makeMockGeminiApiResponse([]), { status: 200 });
+    };
+    const res143 = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      difficulty: 'Brutal',
+      focusMode: 'Main Idea & Structure',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.ok(capturedRepairBrutal.includes(buildRigorPromptBlock('Brutal')), 'Repair prompt must include Brutal rigor block');
+    assert.ok(capturedRegenBrutal.includes(buildRigorPromptBlock('Brutal')), 'Targeted regen prompt must include Brutal rigor block');
+    assert.strictEqual(/subtypeId:\s*"(according_to|not_according_to)"/.test(capturedRegenBrutal), false, 'Brutal targeted regen must never request locate subtypes');
+    assert.strictEqual(res143.questions.length, 4);
+    testPass('14.3: Rigor blocks + priority rule present in generation, repair, and targeted regen prompts; Brutal regen excludes locate');
+
+    // 14.4 Brutal selection prefers fewer weak_distractors (+12 soft penalty) without rejecting candidates
+    console.log('  14.4: Brutal selection prefers clean candidate over weak_distractors without rejecting...');
+    const runWeakDistractorSelectionCheck = async (rigor: DifficultyLevel, onlyFour: boolean) => {
+      resetGroqSessionFailed();
+      resetGroqModelSession();
+      clearRateLimitedModels();
+      setSessionLiveModels(['openai/gpt-oss-120b']);
+      globalThis.fetch = async (url: any, init: any) => {
+        const urlStr = String(url);
+        if (urlStr.includes('/openai/v1/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+        }
+        if (urlStr.includes('api.groq.com')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          const userMsg = parsed?.messages?.[1]?.content || '';
+          const blocks = [...userMsg.matchAll(/QUESTION \d+ \[id:\s*([^\]]+)\]:([\s\S]*?)(?=\nQUESTION \d+ \[id:|\n\nTASK:|$)/g)];
+          const reviews = blocks.map((m) => {
+            const id = m[1];
+            const body = m[2];
+            const hit = body.match(/\(([A-E])\)\s+[^\n]*Analytic passage insight/i);
+            const ans = (hit ? hit[1] : 'A') as 'A' | 'B' | 'C' | 'D' | 'E';
+            const wrongs = (['A', 'B', 'C', 'D'] as const).filter((l) => l !== ans);
+            return {
+              id,
+              chosenLetter: ans,
+              defensibleLetters: [ans],
+              exactlyOneDefensible: true,
+              problem: 'none' as const,
+              supportingSentence: GROUNDED_SENTENCE,
+              obviouslyWrongLetters: id === 'q1' ? [...wrongs] : [],
+              note: id === 'q1' ? 'Weak distractors on q1' : 'Clean'
+            };
+          });
+          return new Response(makeMockGroqResponse(reviews), { status: 200 });
+        }
+        const mkOpts = (tag: string, corrIdx: number) =>
+          [0, 1, 2, 3].map((oi) => {
+            const l = (['A', 'B', 'C', 'D'] as const)[oi];
+            if (oi === corrIdx) {
+              return {
+                letter: l,
+                text: `Analytic passage insight ${tag}.`,
+                explanation: 'Supported by text.',
+                tempting: ''
+              };
+            }
+            const texts = [
+              `Oversimplified endorsement of algorithmic ranking ${tag} claims in modern digital technology.`,
+              `Networked stimuli automatically guarantee deliberate cognitive evaluation ${tag} outcomes.`,
+              `Commercial architecture plays zero role in attention extraction ${tag} dynamics today.`,
+              `Personal user indiscipline alone explains digital platform overload ${tag} phenomena.`
+            ];
+            return {
+              letter: l,
+              text: texts[oi],
+              explanation: 'Incorrect trap.',
+              flawTag: 'scope',
+              tempting: 'Echoes passage terms.'
+            };
+          });
+        const cands = [
+          {
+            id: 'q1',
+            subtypeId: 'assumption',
+            type: 'Strengthen / Weaken',
+            subtype: 'Implicit assumption',
+            stem: 'Unstated assumption stem q1?',
+            correctLetter: 'B',
+            evidence: 'expanding access to networked information',
+            paragraphsNeeded: [SAMPLE_PASSAGE[0], SAMPLE_PASSAGE[1]],
+            options: mkOpts('one', 1)
+          },
+          {
+            id: 'q2',
+            subtypeId: 'central_idea',
+            type: 'Main Idea',
+            subtype: 'Central idea',
+            stem: 'Central idea stem q2?',
+            correctLetter: 'A',
+            evidence: 'commercial architecture of attention extraction',
+            paragraphsNeeded: [SAMPLE_PASSAGE[0]],
+            options: mkOpts('two', 0)
+          },
+          {
+            id: 'q3',
+            subtypeId: 'para_function',
+            type: 'Paragraph Function',
+            subtype: 'Role of a paragraph',
+            stem: 'Paragraph role stem q3?',
+            correctLetter: 'C',
+            evidence: 'conflates instinctive impulse with reflective preference',
+            paragraphsNeeded: [SAMPLE_PASSAGE[1], SAMPLE_PASSAGE[2]],
+            options: mkOpts('three', 2)
+          },
+          {
+            id: 'q4',
+            subtypeId: 'attitude',
+            type: 'Tone & Attitude',
+            subtype: 'Author attitude / tone',
+            stem: 'Attitude stem q4?',
+            correctLetter: 'D',
+            evidence: 'functioned less as an empirical finding than as an organizing faith',
+            paragraphsNeeded: [SAMPLE_PASSAGE[2]],
+            options: mkOpts('four', 3)
+          }
+        ];
+        if (!onlyFour) {
+          cands.push({
+            id: 'q5',
+            subtypeId: 'can_be_inferred',
+            type: 'Inference',
+            subtype: 'Can be inferred',
+            stem: 'Clean inference stem q5?',
+            correctLetter: 'A',
+            evidence: 'degrades the cognitive conditions required to evaluate it',
+            paragraphsNeeded: [SAMPLE_PASSAGE[1]],
+            options: mkOpts('five', 0)
+          });
+        }
+        return new Response(makeMockGeminiApiResponse(cands), { status: 200 });
+      };
+      return generateRcQuestions({
+        paragraphs: SAMPLE_PASSAGE,
+        examType: 'CAT',
+        difficulty: rigor,
+        focusMode: 'Balanced Exam Mix',
+        engine: 'gemini',
+        geminiKey: SECRET_GEMINI_KEY,
+        groqKey: SECRET_GROQ_KEY,
+        useGroq: true,
+        doubleCheck: true
+      });
+    };
+    const res144Chal = await runWeakDistractorSelectionCheck('Challenging', false);
+    assert.strictEqual(res144Chal.questions.some((q) => q.stem.includes('Unstated assumption stem q1')), true, 'Under Challenging, q1 (-9) still wins over q5 (-5)');
+    const res144Brutal = await runWeakDistractorSelectionCheck('Brutal', false);
+    assert.strictEqual(res144Brutal.diagnostics?.reviewerUsed, 'groq', `14.4 must use Groq review, got ${res144Brutal.diagnostics?.reviewerUsed}: ${JSON.stringify(res144Brutal.diagnostics?.whereItWentWrong)}`);
+    assert.strictEqual(
+      res144Brutal.questions.some((q) => q.stem.includes('Clean inference stem q5')),
+      true,
+      `Under Brutal (+12 penalty), clean q5 (-5) must beat q1 (+3). got=${JSON.stringify(res144Brutal.diagnostics?.questionDetails?.map((d) => ({ id: d.id, sub: d.subtypeId, st: d.status, iss: d.issues.map((x) => x.code) })))}`
+    );
+    assert.strictEqual(
+      res144Brutal.questions.some((q) => q.stem.includes('Unstated assumption stem q1')),
+      false,
+      `Under Brutal, q1 (+3/+13) must be dropped in favor of q5/q4. got=${JSON.stringify(res144Brutal.diagnostics?.questionDetails?.map((d) => ({ id: d.id, sub: d.subtypeId, st: d.status, iss: d.issues.map((x) => x.code) })))} stems=${JSON.stringify(res144Brutal.questions.map((q) => q.stem))}`
+    );
+    const res144NoReject = await runWeakDistractorSelectionCheck('Brutal', true);
+    assert.strictEqual(res144NoReject.questions.length, 4, 'Brutal must NEVER reject weak_distractors when needed');
+    assert.strictEqual(res144NoReject.diagnostics?.assemblyMode, 'ai_reviewed');
+    testPass('14.4: Brutal +12 weak_distractors selection preference works without ever rejecting candidates');
+
+    // 14.5 Diagnostics rigor/focus notes + B5 Safari-safe masking across ALL 23 labels & IDs
+    console.log('  14.5: Diagnostics rigor/focus notes (AI, GMAT, rule-based) & Safari-safe B5 masking across all 23 labels/IDs...');
+    const res145Rule = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'CAT',
+      difficulty: 'Brutal',
+      focusMode: 'Main Idea & Structure',
+      engine: 'algorithm'
+    });
+    assert.strictEqual(res145Rule.diagnostics?.rigorLevel, 'Brutal');
+    assert.strictEqual(res145Rule.diagnostics?.focusMode, 'Main Idea & Structure');
+    assert.ok(res145Rule.diagnostics?.rigorFocusNote?.includes('do not apply to rule-based'), 'Rule-based diagnostics must state rigor/focus do not apply');
+
+    const copyRulePre = formatDiagnosticsCopyText(
+      {
+        id: 't-rule-145',
+        title: 'Test',
+        topic: 'Tech',
+        examType: 'CAT',
+        difficulty: 'Brutal',
+        createdAt: Date.now(),
+        paragraphs: SAMPLE_PASSAGE,
+        questions: res145Rule.questions,
+        generation_source: 'algorithm',
+        generation_diagnostics: res145Rule.diagnostics
+      },
+      false
+    );
+    assert.ok(copyRulePre.includes('Focus: Main Idea & Structure'), 'Focus mode note must stay readable pre-submit');
+    assert.ok(copyRulePre.includes('Rigor & Focus:'), 'Copy text must include Rigor & Focus line');
+
+    // GMAT focus-not-applied notice & Hybrid rule-based note
+    resetGroqSessionFailed();
+    resetGroqModelSession();
+    clearRateLimitedModels();
+    setSessionLiveModels(['openai/gpt-oss-120b']);
+    let gemCalls145 = 0;
+    globalThis.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/openai/v1/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+      }
+      if (urlStr.includes('api.groq.com')) {
+        const userMsg = JSON.parse(String(init?.body || '{}'))?.messages?.[1]?.content || '';
+        const blocks = [...userMsg.matchAll(/QUESTION \d+ \[id:\s*([^\]]+)\]:([\s\S]*?)(?=\nQUESTION \d+ \[id:|\n\nTASK:|$)/g)];
+        return new Response(makeMockGroqResponse(blocks.map((m) => {
+          const hit = m[2].match(/\(([A-E])\)\s+[^\n]*Supported GMAT answer/i);
+          const ans = (hit ? hit[1] : 'A') as 'A' | 'B' | 'C' | 'D' | 'E';
+          return {
+            id: m[1],
+            chosenLetter: ans,
+            defensibleLetters: [ans],
+            exactlyOneDefensible: true,
+            problem: 'none',
+            supportingSentence: GROUNDED_SENTENCE,
+            obviouslyWrongLetters: [],
+            note: 'ok'
+          };
+        })), { status: 200 });
+      }
+      gemCalls145++;
+      if (gemCalls145 > 1) {
+        return new Response(makeMockGeminiApiResponse([]), { status: 200 });
+      }
+      const gmatKeys = ['A', 'B', 'C', 'D'];
+      const base4 = makeMockAiQuestions(undefined, ['central_idea', 'can_be_inferred', 'para_function', 'attitude']).map((q, qi) => {
+        const keyL = gmatKeys[qi];
+        const opts5 = [...q.options, { letter: 'E', text: 'Fifth plausible option analyzing engagement models.', explanation: 'Wrong', flawTag: 'scope', tempting: 'adds fifth' }];
+        return {
+          ...q,
+          correctLetter: keyL,
+          options: opts5.map((o: any) => ({
+            ...o,
+            text: o.letter === keyL ? `Supported GMAT answer ${qi + 1} on platform design.` : o.text,
+            tempting: o.letter === keyL ? '' : (o.tempting || 'Plausible reading trap')
+          }))
+        };
+      });
+      // Return only 4 valid for GMAT -> forces 1 rule-based filler = hybrid mode!
+      return new Response(makeMockGeminiApiResponse(base4), { status: 200 });
+    };
+    const res145GmatHybrid = await generateRcQuestions({
+      paragraphs: SAMPLE_PASSAGE,
+      examType: 'GMAT',
+      difficulty: 'Standard',
+      focusMode: 'Main Idea & Structure',
+      engine: 'gemini',
+      geminiKey: SECRET_GEMINI_KEY,
+      groqKey: SECRET_GROQ_KEY,
+      useGroq: true,
+      doubleCheck: true
+    });
+    assert.strictEqual(res145GmatHybrid.diagnostics?.assemblyMode, 'hybrid');
+    assert.strictEqual(res145GmatHybrid.diagnostics?.rigorLevel, 'Standard');
+    assert.strictEqual(res145GmatHybrid.diagnostics?.focusMode, 'Main Idea & Structure');
+    assert.ok(res145GmatHybrid.diagnostics?.rigorFocusNote?.includes('focus not applied to GMAT'), 'GMAT diagnostics must say focus was not applied to GMAT');
+    assert.ok(res145GmatHybrid.diagnostics?.rigorFocusNote?.includes('do not apply to rule-based fallback'), 'Hybrid diagnostics must note rule-based fallback');
+
+    // Safari-safe B5 masking: verify zero lookbehind syntax anywhere in geminiClient regex definitions
+    const geminiSrcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/lib/geminiClient.ts');
+    const geminiSrcSlice = fs.readFileSync(geminiSrcPath, 'utf8').slice(
+      fs.readFileSync(geminiSrcPath, 'utf8').indexOf('const ARCHETYPE_NAMES_SORTED'),
+      fs.readFileSync(geminiSrcPath, 'utf8').indexOf('export function sanitizeDiagnosticsText')
+    );
+    assert.strictEqual(/\(\?<[=!]/.test(geminiSrcSlice), false, 'B5 masking regexes must NOT contain lookbehind (?<= or (?<!) for Safari compatibility');
+
+    // Test EVERY single one of the 23 labels and 23 IDs in all boundary positions before & after submit
+    for (const item of QUESTION_CATALOG) {
+      const variants = [
+        `${item.label} appeared`,
+        `(${item.label}).`,
+        `Type: ${item.label}, ok`,
+        `${item.label} ${item.label}`,
+        `${item.id} appeared`,
+        `[${item.id}]!`,
+        `${item.id} ${item.id}`
+      ];
+      for (const rawText of variants) {
+        const pre = sanitizeDiagnosticsText(rawText, false);
+        const post = sanitizeDiagnosticsText(rawText, true);
+        assert.strictEqual(pre.toLowerCase().includes(item.label.toLowerCase()), false, `Pre-submit failed to mask label "${item.label}" in: "${rawText}" -> "${pre}"`);
+        assert.strictEqual(pre.toLowerCase().includes(item.id.toLowerCase()), false, `Pre-submit failed to mask id "${item.id}" in: "${rawText}" -> "${pre}"`);
+        assert.strictEqual(post, rawText, `Post-submit must preserve "${item.label}" / "${item.id}" in: "${rawText}"`);
+      }
+    }
+    const exceptMaskCheck = sanitizeDiagnosticsText(
+      'Cannot be reasonably inferred (EXCEPT) Main Idea summary attitude',
+      false
+    );
+    assert.strictEqual(
+      /inferred|except|main idea|summary|attitude/i.test(exceptMaskCheck),
+      false,
+      `Adjacent bracketed/mixed labels leaked pre-submit: "${exceptMaskCheck}"`
+    );
+    testPass('14.5: Diagnostics notes (AI/GMAT/hybrid/rule) and Safari-safe B5 masking of all 23 labels+IDs pass');
+
+    // 14.6 All 9 rigor x focus combinations return 4 CAT and 5 GMAT questions
+    console.log('  14.6: End-to-end 9 rigor x focus combinations return 4 CAT and 5 GMAT questions...');
+    for (const exam of ['CAT', 'GMAT'] as ExamType[]) {
+      const targetLen = exam === 'GMAT' ? 5 : 4;
+      for (const rigor of allRigors) {
+        for (const focus of allFocuses) {
+          resetGroqSessionFailed();
+          globalThis.fetch = async (url: any, init: any) => {
+            const urlStr = String(url);
+            if (urlStr.includes('/openai/v1/models')) {
+              return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+            }
+            if (urlStr.includes('api.groq.com')) {
+              const userMsg = JSON.parse(String(init?.body || '{}'))?.messages?.[1]?.content || '';
+              const blocks = [...userMsg.matchAll(/QUESTION \d+ \[id:\s*([^\]]+)\]:([\s\S]*?)(?=\nQUESTION \d+ \[id:|\n\nTASK:|$)/g)];
+              return new Response(makeMockGroqResponse(blocks.map((m) => {
+                const hit = m[2].match(/\(([A-E])\)\s+[^\n]*Supported analytic answer/i);
+                const ans = (hit ? hit[1] : 'A') as 'A' | 'B' | 'C' | 'D' | 'E';
+                return { id: m[1], chosenLetter: ans, defensibleLetters: [ans], exactlyOneDefensible: true, problem: 'none', supportingSentence: GROUNDED_SENTENCE, obviouslyWrongLetters: [], note: 'ok' };
+              })), { status: 200 });
+            }
+            const subIds = exam === 'GMAT'
+              ? ['central_idea', 'can_be_inferred', 'para_function', 'attitude', 'strengthen']
+              : ['central_idea', 'can_be_inferred', 'para_function', 'counter_evidence'];
+            const qs = makeMockAiQuestions(undefined, subIds, exam === 'CAT').slice(0, targetLen).map((q, qi) => {
+              const opts = exam === 'GMAT' && q.options.length < 5
+                ? [...q.options, { letter: 'E', text: 'Fifth distinct analytic choice on platform design.', explanation: 'Wrong', flawTag: 'scope', tempting: 'fifth' }]
+                : q.options;
+              const lettersCycle = exam === 'GMAT' ? ['A', 'B', 'C', 'D', 'E'] : ['A', 'B', 'C', 'D'];
+              const keyL = lettersCycle[qi % lettersCycle.length];
+              return {
+                ...q,
+                correctLetter: keyL,
+                options: opts.map((o: any) => ({
+                  ...o,
+                  text: o.letter === keyL ? `Supported analytic answer ${qi + 1} on platform design.` : o.text,
+                  tempting: o.letter === keyL ? '' : (o.tempting || 'Plausible reading trap')
+                }))
+              };
+            });
+            return new Response(makeMockGeminiApiResponse(qs), { status: 200 });
+          };
+          const resCombo = await generateRcQuestions({
+            paragraphs: SAMPLE_PASSAGE,
+            examType: exam,
+            difficulty: rigor,
+            focusMode: focus,
+            engine: 'gemini',
+            geminiKey: SECRET_GEMINI_KEY,
+            groqKey: SECRET_GROQ_KEY,
+            useGroq: true,
+            doubleCheck: true
+          });
+          assert.strictEqual(resCombo.questions.length, targetLen, `${exam} ${rigor} ${focus} must return ${targetLen} questions`);
+          assert.strictEqual(resCombo.diagnostics?.rigorLevel, rigor);
+          assert.strictEqual(resCombo.diagnostics?.focusMode, focus);
+        }
+      }
+    }
+    testPass('14.6: All 9 rigor x focus combinations return 4 CAT and 5 GMAT questions cleanly');
 
     console.log(`\n======================================================`);
     console.log(`TEST SUITE SUMMARY [seed=0x${(runSeed >>> 0).toString(16)}]: Passed ${passedTests} of ${totalTests} tests.`);

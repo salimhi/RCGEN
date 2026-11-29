@@ -72,19 +72,60 @@ export function checkEvidenceFound(
 
 /**
  * Extracts all quoted phrases (3+ chars) from a stem.
+ * Straight/curly double quotes are extracted directly.
+ * Single quotes ('...' or ‘...’) only count when the opening mark follows start, whitespace,
+ * or punctuation and the matching closing mark is followed by whitespace, punctuation, or end
+ * of string — preventing internal apostrophes/possessives ('s, s', don't, brain's) from matching.
  */
 export function extractQuotedPhrases(text: string): string[] {
   if (!text) return [];
-  const matches: string[] = [];
-  const regex = /["“]([^"”]{3,})["”]|'([^']{3,})'/g;
+  const matches: { index: number; val: string }[] = [];
+  const doubleQuoteSpans: { start: number; end: number }[] = [];
+
+  const dqRegex = /["“]([^"”]{3,})["”]/g;
   let m: RegExpExecArray | null;
-  while ((m = regex.exec(text)) !== null) {
-    const val = (m[1] || m[2] || '').trim();
+  while ((m = dqRegex.exec(text)) !== null) {
+    doubleQuoteSpans.push({ start: m.index, end: m.index + m[0].length });
+    const val = (m[1] || '').trim();
     if (val.length >= 3) {
-      matches.push(val);
+      matches.push({ index: m.index, val });
     }
   }
-  return matches;
+
+  const isInsideDoubleQuotes = (idx: number) =>
+    doubleQuoteSpans.some((sp) => idx >= sp.start && idx < sp.end);
+
+  const isWordBefore = (idx: number) => idx > 0 && /[\p{L}\p{N}]/u.test(text[idx - 1]);
+  const isValidOpenBoundary = (idx: number) => idx === 0 || (!isWordBefore(idx) && /[\s\p{P}]/u.test(text[idx - 1]));
+  const isValidCloseBoundary = (idx: number) =>
+    idx + 1 >= text.length || /[\s\p{P}]/u.test(text[idx + 1]);
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if ((ch === "'" || ch === '‘') && !isInsideDoubleQuotes(i) && isValidOpenBoundary(i)) {
+      const expectedClosers = ch === '‘' ? ['’'] : ["'", '’'];
+      let closeIdx = -1;
+      for (let j = i + 1; j < text.length; j++) {
+        if (isInsideDoubleQuotes(j)) break;
+        if (expectedClosers.includes(text[j]) && isValidCloseBoundary(j)) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        const val = text.slice(i + 1, closeIdx).trim();
+        if (val.length >= 3) {
+          matches.push({ index: i, val });
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  return matches.sort((a, b) => a.index - b.index).map((item) => item.val);
 }
 
 /**

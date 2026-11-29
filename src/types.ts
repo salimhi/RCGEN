@@ -49,12 +49,12 @@ export const QUESTION_TYPES: readonly QuestionType[] = [
 
 export function mapSubtypeToType(subtype?: string): QuestionType {
   const s = (subtype || '').toLowerCase().trim();
-  if (/title|central\s*idea|primary\s*purpose/.test(s)) return 'Main Idea';
+  if (/title|central\s*idea|primary\s*purpose|summar/.test(s)) return 'Main Idea';
+  if (/according\s*to\s*the\s*passage|\bdetail\b|not\s+true\s+according/.test(s)) return 'Detail & Logic';
+  if (/role\s*of|paragraph|example|logical\s*relation|relational\s*function/.test(s)) return 'Paragraph Function';
   if (/can(not)?\s*be\s*inferred|except|author\s*would|agree|disagree|application/.test(s)) return 'Inference';
-  if (/according\s*to\s*the\s*passage/.test(s)) return 'Detail & Logic';
-  if (/role\s*of|paragraph|example/.test(s)) return 'Paragraph Function';
   if (/attitude|stance|tone/.test(s)) return 'Tone & Attitude';
-  if (/assumption|strengthen|weaken/.test(s)) return 'Strengthen / Weaken';
+  if (/assumption|strengthen|weaken|challenge|counter|undermine/.test(s)) return 'Strengthen / Weaken';
   if (/meaning|phrase|word\s*in\s*context|vocabulary/.test(s)) return 'Vocabulary in Context';
   return 'Inference';
 }
@@ -131,6 +131,7 @@ export interface DiagnosticsCallTokenUsage {
 export interface DiagnosticsIssue {
   code: string;
   plainText: string;
+  postSubmitDetail?: string;
   severity: 'hard' | 'soft';
   action: 'kept_with_flag' | 'sent_to_repair' | 'replaced' | 'dropped';
   stage: string;
@@ -172,6 +173,8 @@ export interface DiagnosticsReviewerProof {
   reviewerPassageWordCount: number;
   sourcePassageWordCount: number;
   questionsReviewed: number;
+  initialQuestionsReviewed?: number;
+  reReviewQuestionsReviewed?: number;
   optionsShortened?: boolean;
 }
 
@@ -233,6 +236,16 @@ export interface GenerationDiagnostics {
   ruleBasedCount?: number;
   droppedCount?: number;
   thinkingBudgetUsed?: number | null;
+  structuralFailureCount?: number;
+  structuralFailureStages?: {
+    initial: number;
+    repairRound1?: number;
+    repairRound2?: number;
+    regeneration?: number;
+  };
+  rigorLevel?: DifficultyLevel;
+  focusMode?: string;
+  rigorFocusNote?: string;
 }
 
 export interface TypeBreakdownItem {
